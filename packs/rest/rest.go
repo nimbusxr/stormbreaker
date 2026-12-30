@@ -121,7 +121,7 @@ func load(s *core.Suite) (*settings, error) {
 		})
 		s.OnClose(func(context.Context) error {
 			for _, p := range st.pools {
-				p.client.CloseIdleConnections()
+				p.tr.CloseIdleConnections()
 			}
 			return nil
 		})
@@ -451,6 +451,7 @@ func sendCount(sc *core.Scenario, a core.Args) error {
 	if err != nil {
 		return err
 	}
+	authorize(req)
 	size := int64(arrival.BatchSize(rate))
 	batch := slices.Repeat([]*http.Request{req}, int(min(size, max(n, 0))))
 	requests := func(yield func([]*http.Request, error) bool) {
@@ -577,6 +578,7 @@ func (b *binding) request(ctx context.Context, rec *streams.Record) (*http.Reque
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	authorize(req)
 	headers, err := merged(rec, b.headMeta, "headers", b.headerSet)
 	if err != nil {
 		return nil, err
@@ -593,24 +595,27 @@ func (b *binding) address(rec *streams.Record) (string, error) {
 		return "", err
 	}
 	var missing error
-	path := variable.ReplaceAllStringFunc(b.path, func(m string) string {
-		name := m[1 : len(m)-1]
-		if v, ok := b.pathSet[name]; ok {
-			return url.PathEscape(v)
-		}
-		// A variable can name a nested value: it is a path into the metadata, not a key.
-		v := valueAt(vars, name)
-		if v == nil {
-			if b.pathMeta == "" {
-				missing = fmt.Errorf("the path %s names {%s}, but the %s stream takes no path variables from its records; "+
-					"say where with \"the %s stream path variables are the <name> metadata\"", b.path, name, b.name, b.name)
-			} else {
-				missing = fmt.Errorf("the %s metadata of %s has no %s, which the path %s names", b.pathMeta, rec.Ref, name, b.path)
+	path := b.path
+	if strings.Contains(path, "{") {
+		path = variable.ReplaceAllStringFunc(path, func(m string) string {
+			name := m[1 : len(m)-1]
+			if v, ok := b.pathSet[name]; ok {
+				return url.PathEscape(v)
 			}
-			return m
-		}
-		return url.PathEscape(fmt.Sprint(v))
-	})
+			// A variable can name a nested value: it is a path into the metadata, not a key.
+			v := valueAt(vars, name)
+			if v == nil {
+				if b.pathMeta == "" {
+					missing = fmt.Errorf("the path %s names {%s}, but the %s stream takes no path variables from its records; "+
+						"say where with \"the %s stream path variables are the <name> metadata\"", b.path, name, b.name, b.name)
+				} else {
+					missing = fmt.Errorf("the %s metadata of %s has no %s, which the path %s names", b.pathMeta, rec.Ref, name, b.path)
+				}
+				return m
+			}
+			return url.PathEscape(fmt.Sprint(v))
+		})
+	}
 	if missing != nil {
 		return "", missing
 	}
@@ -653,6 +658,9 @@ func merged(rec *streams.Record, entry, what string, set map[string]string) (map
 	m, err := metaMap(rec, entry, what)
 	if err != nil {
 		return nil, err
+	}
+	if len(set) == 0 {
+		return m, nil
 	}
 	out := make(map[string]any, len(m)+len(set))
 	for k, v := range m {

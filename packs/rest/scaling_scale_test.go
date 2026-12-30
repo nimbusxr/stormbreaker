@@ -59,7 +59,7 @@ func TestRESTScaling(t *testing.T) {
 		t.Fatal(err)
 	}
 	counted := func() int64 {
-		resp, err := st.pools[0].client.Get(url + "/count")
+		resp, err := (&http.Client{Transport: st.pools[0].tr}).Get(url + "/count")
 		if err != nil {
 			t.Fatal(err)
 		}
