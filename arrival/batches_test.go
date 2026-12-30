@@ -235,6 +235,7 @@ func gcPercent() int {
 
 func TestTheGarbageCollectorRelaxesOnlyForAHighRate(t *testing.T) {
 	t.Setenv("GOGC", "")
+	t.Setenv("GOMEMLIMIT", "")
 	before := gcPercent()
 	check := func(rate float64, want int) {
 		t.Helper()
@@ -267,8 +268,15 @@ func TestTheGarbageCollectorRelaxesOnlyForAHighRate(t *testing.T) {
 		t.Errorf("after both it was %d", got)
 	}
 
-	// A GOGC someone set is theirs.
+	if relaxed.floor != nil {
+		t.Error("the heap's floor stayed")
+	}
+
+	// A GOGC or GOMEMLIMIT someone set is theirs.
 	t.Setenv("GOGC", "200")
+	check(relaxGCFrom, before)
+	t.Setenv("GOGC", "")
+	t.Setenv("GOMEMLIMIT", "1GiB")
 	check(relaxGCFrom, before)
 }
 

@@ -41,35 +41,42 @@ func Batches[T any](chunks iter.Seq2[[]T, error], size int) iter.Seq2[[]T, error
 	}
 }
 
-// relaxedGC and relaxGCFrom: the records a run makes live only until they are answered, so there is
-// little to keep, and at Go's own pace the collector takes a sixth of a small runner's CPU, and most
-// of a large one's. Past this rate, collecting less often gives that CPU back to the load.
+// The records a run makes live only until they are answered, so there is little to keep. At Go's own
+// pace the collector then runs hundreds of times a second, and takes a sixth of a small runner's CPU
+// and most of a large one's. From relaxGCFrom arrivals a second it collects less often.
 const (
-	relaxedGC   = 400
 	relaxGCFrom = 10_000
+	relaxedGC   = 400
+	// heapFloor is what the collector counts as kept, however little is: with relaxedGC, it lets
+	// about 320 MB of garbage gather between collections. It is never touched, so it takes no memory
+	// itself.
+	heapFloor = 64 << 20
 )
 
 var relaxed struct {
 	sync.Mutex
 	holders, before int
+	floor           []byte
 }
 
 // relaxGC collects less often until release is called, for every run of arrivals at a rate that
-// needs it at once. A GOGC set by whoever started the process is theirs, and stays.
+// needs it at once. A GOGC or GOMEMLIMIT set by whoever started the process is theirs, and stays.
 func relaxGC(rate float64) (release func()) {
-	if rate < relaxGCFrom || os.Getenv("GOGC") != "" {
+	if rate < relaxGCFrom || os.Getenv("GOGC") != "" || os.Getenv("GOMEMLIMIT") != "" {
 		return func() {}
 	}
 	relaxed.Lock()
 	defer relaxed.Unlock()
 	if relaxed.holders++; relaxed.holders == 1 {
 		relaxed.before = debug.SetGCPercent(relaxedGC)
+		relaxed.floor = make([]byte, heapFloor)
 	}
 	return func() {
 		relaxed.Lock()
 		defer relaxed.Unlock()
 		if relaxed.holders--; relaxed.holders == 0 {
 			debug.SetGCPercent(relaxed.before)
+			relaxed.floor = nil
 		}
 	}
 }

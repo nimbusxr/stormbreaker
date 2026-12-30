@@ -30,6 +30,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -175,6 +176,7 @@ type Stream struct {
 	def    *Definition
 	lib    *fixtures.Library
 	opts   Options
+	window string // opts.Window as the fixtures read it
 	shapes []shape
 	total  int
 }
@@ -204,7 +206,7 @@ func OpenWith(def *Definition, lib *fixtures.Library, opts Options) (*Stream, er
 	if err := def.validate(); err != nil {
 		return nil, err
 	}
-	s := &Stream{def: def, lib: lib, opts: opts}
+	s := &Stream{def: def, lib: lib, opts: opts, window: opts.Window.UTC().Format(time.RFC3339Nano)}
 	for _, e := range def.Mix {
 		sh := shape{entry: e}
 		for _, ref := range e.Messages() {
@@ -417,12 +419,10 @@ func (s *Stream) record(key int64, pos int, f *fixtures.Fixture, e MixEntry, gen
 	// The discriminator leaves the stream's name out, so streams generated for the same run
 	// agree message for message; it has the position, so a key's messages get values of their
 	// own unless one references another.
+	k, p := strconv.FormatInt(key, 10), strconv.Itoa(pos)
 	scope := fixtures.InstanceScope{
-		Discriminator: fmt.Sprintf("%s|%s|%d|%d", s.opts.Seed, s.opts.Run, key, pos),
-		Attributes: map[string]string{
-			"run.id": s.opts.Run, "run.key": fmt.Sprint(key), "run.position": fmt.Sprint(pos),
-			"run.window": s.opts.Window.UTC().Format(time.RFC3339Nano),
-		},
+		Discriminator: s.opts.Seed + "|" + s.opts.Run + "|" + k + "|" + p,
+		Attributes:    map[string]string{"run.id": s.opts.Run, "run.key": k, "run.position": p, "run.window": s.window},
 	}
 	x, err := s.lib.Instance(f, fixtures.Input{
 		Scope: scope, Overrides: e.Set,
