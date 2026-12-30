@@ -44,9 +44,12 @@ func bucketOf(d time.Duration) int {
 }
 
 // Record counts one duration.
-func (h *Histogram) Record(d time.Duration) {
-	h.counts[bucketOf(d)].Add(1)
-	h.total.Add(1)
+func (h *Histogram) Record(d time.Duration) { h.RecordN(d, 1) }
+
+// RecordN counts one duration n times.
+func (h *Histogram) RecordN(d time.Duration, n int64) {
+	h.counts[bucketOf(d)].Add(n)
+	h.total.Add(n)
 	for {
 		m := h.max.Load()
 		if int64(d) <= m || h.max.CompareAndSwap(m, int64(d)) {

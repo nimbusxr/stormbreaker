@@ -84,6 +84,8 @@ func send(sc *core.Scenario, a core.Args) error {
 
 `arrival.Run` stops with `arrival.ErrOverloaded` when too many calls are in flight, and with `arrival.ErrBehind` when calls keep leaving late. Either way, the load it reports is not the load that was asked for, and the step fails. `Warm` sends the first call, and waits for it, before the clock starts, so a client that connects on its first call is connected before the rate applies.
 
+Past about 100,000 calls a second, a goroutine for each call and one goroutine generating the records become the limit. `arrival.RunBatches` lets calls go in batches a millisecond apart, and `streams.Chunks` generates those batches on several CPUs, in order. stormbreaker-kafka uses both.
+
 ## A metrics pack
 
 A metrics pack keeps three rules too:

@@ -4,8 +4,8 @@ go 1.27.0
 
 require (
 	github.com/goccy/go-yaml v1.19.2
-	github.com/iskorotkov/avro/v2 v2.35.1
-	github.com/nimbusxr/axx v0.8.22
+	github.com/iskorotkov/avro/v2 v2.36.0
+	github.com/nimbusxr/axx v0.8.24
 	github.com/pb33f/libopenapi v0.46.0
 	github.com/pb33f/libopenapi-validator v0.17.1
 	github.com/spf13/cobra v1.10.2
@@ -20,7 +20,7 @@ require (
 	github.com/basgys/goxml2json v1.1.1-0.20231018121955-e66ee54ceaad // indirect
 	github.com/bufbuild/protocompile v0.14.1 // indirect
 	github.com/buger/jsonparser v1.6.1 // indirect
-	github.com/dlclark/regexp2/v2 v2.16.1 // indirect
+	github.com/dlclark/regexp2/v2 v2.18.0 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/go-openapi/jsonpointer v1.0.4 // indirect
 	github.com/go-viper/mapstructure/v2 v2.5.0 // indirect

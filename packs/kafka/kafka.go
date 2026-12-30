@@ -35,7 +35,7 @@ const Name = "stormbreaker-kafka"
 // Config is the pack's section of axx.yaml.
 type Config struct {
 	// MaxInFlight is how many events may be in flight before the publish stops, failing: the
-	// cluster is not keeping up (default 50,000).
+	// cluster is not keeping up (default a second's events, and at least 50,000).
 	MaxInFlight int64 `json:"maxInFlight"`
 	// MaxDrift is how late events may leave their due time, for five seconds in a row, before the
 	// publish stops, failing: the driver is not keeping up (default 1s; "off" turns it off).
@@ -73,7 +73,7 @@ var configSchema = json.RawMessage(`{
   "type": "object",
   "description": "How stormbreaker-kafka publishes its load.",
   "properties": {
-    "maxInFlight": {"type": "integer", "description": "How many events may be in flight before the publish stops, failing because the cluster is not keeping up (default 50000)."},
+    "maxInFlight": {"type": "integer", "description": "How many events may be in flight before the publish stops, failing because the cluster is not keeping up (default a second's events, and at least 50000)."},
     "maxDrift": {"type": "string", "description": "How late events may leave their due time, for five seconds in a row, before the publish stops, failing because the driver is not keeping up (default 1s; off turns it off)."}
   },
   "additionalProperties": false
@@ -417,10 +417,6 @@ func publish(sc *core.Scenario, name, schemaFile string, rate float64) error {
 	if err != nil {
 		return err
 	}
-	cl, err := b.service.Producer(sc, b.topic)
-	if err != nil {
-		return err
-	}
 	ser, err := b.service.Serializer(sc, b.topic)
 	if err != nil {
 		return err
@@ -437,27 +433,13 @@ func publish(sc *core.Scenario, name, schemaFile string, rate float64) error {
 		}
 		enc.schema = string(text)
 	}
-	ctx := sc.Context()
-	records := func(yield func(*kgo.Record, error) bool) {
-		for rec, err := range b.stream.All() {
-			if err != nil {
-				yield(nil, err)
-				return
-			}
-			kr, err := enc.record(ctx, rec)
-			if !yield(kr, err) || err != nil {
-				return
-			}
-		}
+	opts, err := b.service.ProducerOpts(sc, b.topic)
+	if err != nil {
+		return err
 	}
-	// A producer connects to the partitions' leaders, and an Avro serializer registers its schema,
-	// on their first event: the warm start does both before the rate applies, so a cold producer
-	// neither drifts nor fills the in-flight bound in its first moments.
 	live := &arrival.Live{}
 	r.Load(name, sbcore.Arrivals(name, "kafka", b.topic, rate, b.stream.Records(), live))
-	res, err := arrival.Run(ctx, rate, records, func(ctx context.Context, kr *kgo.Record) error {
-		return cl.ProduceSync(ctx, kr).FirstErr()
-	}, arrival.Options{MaxInFlight: st.maxInFlight, MaxDrift: st.maxDrift, Warm: true, Live: live})
+	res, err := drive(sc.Context(), opts, b.stream, enc, rate, st, live)
 	if res != nil {
 		c := stateKey.Of(sc)
 		c.mu.Lock()
@@ -472,6 +454,34 @@ func publish(sc *core.Scenario, name, schemaFile string, rate float64) error {
 		sc.Log("stormbreaker-kafka: %s to %s: %d sent at %g/s, %d failed", name, b.topic, res.Sent, rate, res.Failed)
 	}
 	return err
+}
+
+// drive publishes a stream's records at rate, with a client of its own: the options given, and a
+// buffer that holds everything the in-flight bound allows, so that the bound decides when a publish
+// stops, never a wait to buffer that would look like a slow driver.
+func drive(ctx context.Context, opts []kgo.Opt, stream *streams.Stream, enc *encoder, rate float64, st *settings, live *arrival.Live) (*arrival.Result, error) {
+	maxInFlight := st.maxInFlight
+	if maxInFlight <= 0 {
+		maxInFlight = max(50_000, int64(rate))
+	}
+	size := arrival.BatchSize(rate)
+	cl, err := kgo.NewClient(append(opts, kgo.MaxBufferedRecords(int(maxInFlight)+2*size))...)
+	if err != nil {
+		return nil, err
+	}
+	defer cl.Close()
+	records := arrival.Batches(streams.Chunks(ctx, stream, stream.KeysFor(size), 0, func(rec *streams.Record) (*kgo.Record, error) {
+		return enc.record(ctx, rec)
+	}), size)
+	// A producer connects to the partitions' leaders, and an Avro serializer registers its schema,
+	// on their first event: the warm start does both before the rate applies, so a cold producer
+	// neither drifts nor fills the in-flight bound in its first moments.
+	return arrival.RunBatches(ctx, rate, records, func(ctx context.Context, batch []*kgo.Record, done func(error)) {
+		promise := func(_ *kgo.Record, err error) { done(err) }
+		for _, kr := range batch {
+			cl.Produce(ctx, kr, promise)
+		}
+	}, arrival.Options{MaxInFlight: maxInFlight, MaxDrift: st.maxDrift, Warm: true, Live: live})
 }
 
 // caughtUp waits for a consumer group's lag on a topic to reach zero.

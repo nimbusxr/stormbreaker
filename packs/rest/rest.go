@@ -8,14 +8,15 @@ package sbrest
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"iter"
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -55,7 +56,7 @@ type Config struct {
 }
 
 type settings struct {
-	client      *http.Client
+	pools       []*pool
 	timeout     time.Duration
 	maxInFlight int64
 	maxDrift    time.Duration
@@ -100,16 +101,30 @@ func load(s *core.Suite) (*settings, error) {
 		if conns <= 0 {
 			conns = 512
 		}
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.MaxIdleConns, tr.MaxIdleConnsPerHost, tr.MaxConnsPerHost = 0, conns, conns
+		fresh := false
 		switch s.Interpolate(c.Connections) {
 		case "", "reuse":
 		case "fresh":
-			tr.DisableKeepAlives = true
+			fresh = true
 		default:
 			return nil, fmt.Errorf("packs.%s.connections is fresh or reuse, not %q", Name, c.Connections)
 		}
-		st.client = &http.Client{Transport: tr}
+		// A service's certificate is verified as axx's own steps verify it.
+		var axx rest.Config
+		if err := s.PackConfig("rest", &axx); err != nil {
+			return nil, err
+		}
+		verify := axx.TLS.Verify == nil || *axx.TLS.Verify
+		st.pools = newPools(conns, func(tr *http.Transport) {
+			tr.DisableKeepAlives = fresh
+			tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: !verify} //nolint:gosec // only when axx.yaml says so, for axx's steps and these alike
+		})
+		s.OnClose(func(context.Context) error {
+			for _, p := range st.pools {
+				p.client.CloseIdleConnections()
+			}
+			return nil
+		})
 		return st, nil
 	})
 }
@@ -417,22 +432,7 @@ func sendStream(sc *core.Scenario, a core.Args) error {
 	if err := ready(sc); err != nil {
 		return err
 	}
-	rate := float64(a.Int(1))
-	// Requests are built as they come due, a few thousand ahead: building them all first would
-	// hold the whole stream.
-	requests := func(yield func(*http.Request, error) bool) {
-		for rec, err := range b.stream.All() {
-			if err != nil {
-				yield(nil, err)
-				return
-			}
-			req, err := b.request(sc.Context(), rec)
-			if !yield(req, err) || err != nil {
-				return
-			}
-		}
-	}
-	return run(sc, st, b.name, sending{stream: b.name, target: b.service.Name, planned: b.stream.Records()}, rate, requests)
+	return run(sc, st, b.name, sending{stream: b.name, target: b.service.Name, planned: b.stream.Records()}, float64(a.Int(1)), b.requests(sc.Context(), float64(a.Int(1))))
 }
 
 func sendCount(sc *core.Scenario, a core.Args) error {
@@ -446,10 +446,16 @@ func sendCount(sc *core.Scenario, a core.Args) error {
 	}
 	n, method, path, rate := int64(a.Int(0)), strings.ToUpper(a.String(1)), a.String(2), float64(a.Int(3))
 	u := strings.TrimRight(svc.URL, "/") + path
-	requests := func(yield func(*http.Request, error) bool) {
-		for range n {
-			req, err := http.NewRequestWithContext(sc.Context(), method, u, nil)
-			if !yield(req, err) || err != nil {
+	// Every request is the same one: each is sent as a copy of its own.
+	req, err := http.NewRequestWithContext(sc.Context(), method, u, nil)
+	if err != nil {
+		return err
+	}
+	size := int64(arrival.BatchSize(rate))
+	batch := slices.Repeat([]*http.Request{req}, int(min(size, max(n, 0))))
+	requests := func(yield func([]*http.Request, error) bool) {
+		for left := n; left > 0; left -= size {
+			if !yield(batch[:min(size, left)], nil) {
 				return
 			}
 		}
@@ -478,31 +484,12 @@ type report struct {
 	Statuses map[string]int64 `json:"statuses,omitempty"`
 }
 
-func run(sc *core.Scenario, st *settings, what string, l sending, rate float64, requests iter.Seq2[*http.Request, error]) error {
+func run(sc *core.Scenario, st *settings, what string, l sending, rate float64, requests iter.Seq2[[]*http.Request, error]) error {
 	live := &arrival.Live{}
 	if r, ok := sbcore.Current(sc); ok {
 		r.Load(l.stream, sbcore.Arrivals(l.stream, "rest", l.target, rate, l.planned, live))
 	}
-	var mu sync.Mutex
-	statuses := map[string]int64{}
-	res, err := arrival.Run(sc.Context(), rate, requests, func(ctx context.Context, req *http.Request) error {
-		resp, err := st.client.Do(req.WithContext(ctx))
-		if err != nil {
-			mu.Lock()
-			statuses["error"]++
-			mu.Unlock()
-			return err
-		}
-		_, _ = io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-		mu.Lock()
-		statuses[fmt.Sprint(resp.StatusCode)]++
-		mu.Unlock()
-		if resp.StatusCode >= 400 {
-			return fmt.Errorf("%s %s answered %s", req.Method, req.URL.Path, resp.Status)
-		}
-		return nil
-	}, arrival.Options{Timeout: st.timeout, MaxInFlight: st.maxInFlight, MaxDrift: st.maxDrift, Live: live})
+	res, statuses, err := drive(sc.Context(), st, rate, requests, live)
 	if res != nil {
 		c := stateKey.Of(sc)
 		c.mu.Lock()
@@ -565,6 +552,15 @@ func clientQuantile(sc *core.Scenario, a core.Args) error {
 			fmt.Sprintf("at most %gs", limit), fmt.Sprintf("%gs", got))
 	}
 	return nil
+}
+
+// requests are the stream's in batches for rate, built on every core as they come due, a little
+// ahead: building them all first would hold the whole stream.
+func (b *binding) requests(ctx context.Context, rate float64) iter.Seq2[[]*http.Request, error] {
+	size := arrival.BatchSize(rate)
+	return arrival.Batches(streams.Chunks(ctx, b.stream, b.stream.KeysFor(max(size, buildAhead)), 0, func(rec *streams.Record) (*http.Request, error) {
+		return b.request(ctx, rec)
+	}), size)
 }
 
 var variable = regexp.MustCompile(`\{([^{}]+)\}`)

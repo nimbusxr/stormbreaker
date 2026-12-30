@@ -2,12 +2,14 @@ package streams
 
 import (
 	"bytes"
+	"context"
 	"crypto/md5"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -229,6 +231,107 @@ func TestASeriesSharesItsIdentityThroughReferenceAndItsTraceBySpan(t *testing.T)
 	if series == 0 {
 		t.Error("no key took the series shape")
 	}
+}
+
+func TestChunksGiveExactlyTheWholeStreamInOrder(t *testing.T) {
+	for _, name := range []string{"parcels-load", "parcel-lifecycle"} {
+		def := load(t, name)
+		s := open(t, def, "run-1", "run-1")
+		want := bytesOf(records(t, s, 0, def.Count))
+		for _, c := range []struct{ keys, workers int }{{1, 1}, {1, 4}, {7, 3}, {1000, 8}, {7, 0}} {
+			var got [][]byte
+			for chunk, err := range Chunks(context.Background(), s, c.keys, c.workers, func(r *Record) (*Record, error) { return r, nil }) {
+				if err != nil {
+					t.Fatal(err)
+				}
+				got = append(got, bytesOf(chunk)...)
+			}
+			if !slices.EqualFunc(got, want, bytes.Equal) {
+				t.Errorf("%s in chunks of %d on %d workers: %d records, not the %d of the whole stream, in order", name, c.keys, c.workers, len(got), len(want))
+			}
+		}
+	}
+}
+
+func TestAChunkHoldsItsKeysWhole(t *testing.T) {
+	def := load(t, "parcel-lifecycle")
+	s := open(t, def, "run-1", "run-1")
+	seen := map[int64]int{}
+	n := 0
+	for chunk, err := range Chunks(context.Background(), s, 3, 2, func(r *Record) (*Record, error) { return r, nil }) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range chunk {
+			if at, ok := seen[r.Key]; ok && at != n {
+				t.Fatalf("key %d is in chunks %d and %d", r.Key, at, n)
+			}
+			seen[r.Key] = n
+		}
+		n++
+	}
+}
+
+func TestAFailureInAChunkStopsThemInOrder(t *testing.T) {
+	def := load(t, "parcels-load")
+	s := open(t, def, "run-1", "run-1")
+	boom := errors.New("boom")
+	var keys []int64
+	var failed error
+	for chunk, err := range Chunks(context.Background(), s, 2, 4, func(r *Record) (*Record, error) {
+		if r.Key == 5 {
+			return nil, boom
+		}
+		return r, nil
+	}) {
+		if err != nil {
+			failed = err
+			break
+		}
+		for _, r := range chunk {
+			keys = append(keys, r.Key)
+		}
+	}
+	if !errors.Is(failed, boom) || !slices.Equal(keys, []int64{0, 1, 2, 3}) {
+		t.Errorf("keys %v before %v", keys, failed)
+	}
+}
+
+func TestChunksStopWithTheIterationAndWithTheirContext(t *testing.T) {
+	def := parse(t, "big", "count: 1000000\nmix: [{fixture: parcel#standard, weight: 1}]\n")
+	s := open(t, def, "run-1", "run-1")
+	before := runtime.NumGoroutine()
+	// What the runtime itself starts comes and goes: a leak stays.
+	noneLeft := func() {
+		t.Helper()
+		after := runtime.NumGoroutine()
+		for deadline := time.Now().Add(2 * time.Second); after > before && time.Now().Before(deadline); after = runtime.NumGoroutine() {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if after > before {
+			t.Errorf("%d goroutines, %d before", after, before)
+		}
+	}
+	for _, err := range Chunks(context.Background(), s, 10, 4, func(r *Record) (*Record, error) { return r, nil }) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		break
+	}
+	noneLeft()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var failed error
+	for _, err := range Chunks(ctx, s, 10, 4, func(r *Record) (*Record, error) { return r, nil }) {
+		cancel()
+		if err != nil {
+			failed = err
+		}
+	}
+	if !errors.Is(failed, context.Canceled) {
+		t.Errorf("after cancelling: %v", failed)
+	}
+	noneLeft()
 }
 
 func TestRangesGiveExactlyTheWholeStream(t *testing.T) {
