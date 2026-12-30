@@ -343,15 +343,19 @@ func TestAWriteNobodyDeclaredIsWarnedAbout(t *testing.T) {
 		}
 		run := &Run{sc: sc}
 		runKey.Of(sc).run = run
-		if tc.declared {
-			run.observed = map[string]bool{"PCL-1": true}
-		}
-		for range 2 { // said once
-			sc.SetStep(&core.StepInfo{Keyword: "When", Text: "it is sent", Line: 12, Definition: tc.def})
+		for line := range 2 {
+			sc.SetStep(&core.StepInfo{Keyword: "When", Text: "it is sent", Line: 12 + line, Definition: tc.def})
 			if err := hook(t, "stormbreaker.run.gate")(sc); err != nil {
 				t.Fatal(name, err)
 			}
 		}
+		if len(sk.logs) != 0 {
+			t.Errorf("%s: warned before the scenario ended, when a response can still hold the identity: %q", name, sk.logs)
+		}
+		if tc.declared {
+			run.observed = map[string]bool{"PCL-1": true}
+		}
+		run.warnUndeclared()
 		if len(sk.logs) != tc.warnings || tc.warnings > 0 && !strings.HasPrefix(sk.logs[0], "warning: line 12 sends") {
 			t.Errorf("%s: want %d warnings: %q", name, tc.warnings, sk.logs)
 		}

@@ -59,7 +59,7 @@ An identity named after its record exists is still cleaned up. The dispatcher's 
 
 `in` is the store the dispatcher looks in, and `at` is the place in it. For a request, these are the service's name and the request's path.
 
-A scenario that sends a `POST`, `PUT` or `PATCH`, or publishes an event, and has declared nothing by then gets a warning in its log: nobody would clean up what it creates.
+A scenario that sends a `POST`, `PUT` or `PATCH`, or publishes an event, and ends without declaring an identity by hand gets a warning in its log: nobody cleans up what it created.
 
 ## Practice
 

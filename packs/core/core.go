@@ -126,7 +126,7 @@ type Run struct {
 	observers []func(*Run) error
 	observed  map[string]bool
 	keyword   string // Given, When or Then: the one the scenario's steps are under
-	warned    bool
+	wrote     *write // the first thing it sent by hand that is likely to create data
 	gone      bool
 	stop      context.CancelFunc
 	beats     sync.WaitGroup
@@ -533,37 +533,50 @@ func beforeStep(sc *core.Scenario) error {
 			return err
 		}
 	}
-	r.warnUndeclared(sc)
+	r.noteWrite(sc)
 	return r.Ready(sc.Context())
 }
 
-// warnUndeclared says once, in the scenario's log, that it sends something by hand that is likely to
-// create data, and that the run knows no identity of it: nobody would clean that data up.
-func (r *Run) warnUndeclared(sc *core.Scenario) {
+// write is what a scenario sent by hand, the line that sent it, and how to say where its identity is.
+type write struct {
+	line      int
+	what, how string
+}
+
+// noteWrite keeps the first step that sends something by hand that is likely to create data.
+func (r *Run) noteWrite(sc *core.Scenario) {
 	st := sc.Step()
 	if st == nil {
 		return
 	}
-	var what, how string
+	w := write{line: st.Line}
 	switch st.Definition {
 	case stepExecute:
 		if !writes(sc) {
 			return
 		}
-		what, how = "a request", `"the requests are identified by $.reference"`
+		w.what, w.how = "a request", `"the requests are identified by $.reference"`
 	case "kafka.event.publish", "kafka.event.publish.schema":
-		what, how = "an event", `"the <topic> kafka events are identified by the payload $.id"`
+		w.what, w.how = "an event", `"the <topic> kafka events are identified by the payload $.id"`
 	default:
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.warned || len(r.observed) > 0 {
-		return
+	if r.wrote == nil {
+		r.wrote = &w
 	}
-	r.warned = true
-	sc.Log("warning: line %d sends %s, and the run has declared no identity for what it creates, so no dispatcher will "+
-		"clean it up. Say where its identity is with %s, or name it with \"the run creates ...\".", st.Line, what, how)
+}
+
+// warnUndeclared says, as the scenario ends, that what it sent by hand was never declared: nobody
+// cleans that up. It waits for the end because a response can hold the identity.
+func (r *Run) warnUndeclared() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if w := r.wrote; w != nil && len(r.observed) == 0 {
+		r.sc.Log("warning: line %d sends %s, and the run declared no identity for what it creates, so no dispatcher cleans it up. "+
+			"Say where its identity is with %s, or name it with \"the run creates ...\".", w.line, w.what, w.how)
+	}
 }
 
 // writes reports whether the scenario has staged a request that can create something.
@@ -620,6 +633,7 @@ func unanswered(err error) bool {
 func (r *Run) close() error {
 	r.stop()
 	r.beats.Wait()
+	r.warnUndeclared()
 	ctx := context.Background()
 	defer r.attachJournal(ctx)
 	r.reportFinal(ctx)
