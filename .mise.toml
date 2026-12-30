@@ -1,9 +1,9 @@
 [tools]
-go = "1.27.3"
+go = "1.27.5"
 golangci-lint = "2"
 goreleaser = "2"
-lefthook = "2.2.2"
-node = "22"  # docs site only
+lefthook = "2.3.3"
+node = "26"  # docs site and the UI's web app only
 "aqua:gitleaks/gitleaks" = "latest"
 "aqua:rhysd/actionlint" = "latest"
 "aqua:gotestyourself/gotestsum" = "latest"  # scripts/gotest.sh, in CI

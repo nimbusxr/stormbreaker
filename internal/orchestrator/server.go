@@ -162,6 +162,7 @@ func readJSON(r *http.Request, v any) error {
 	return nil
 }
 
+// queryInt is a query parameter that is a position (a sequence number), held within lo and hi.
 func queryInt(r *http.Request, name string, def, lo, hi int64) (int64, error) {
 	s := r.URL.Query().Get(name)
 	if s == "" {
@@ -172,6 +173,19 @@ func queryInt(r *http.Request, name string, def, lo, hi int64) (int64, error) {
 		return 0, refuse(http.StatusBadRequest, "%s is a number, not %q", name, s)
 	}
 	return max(lo, min(hi, n)), nil
+}
+
+// queryCount is a query parameter that is how many of something to give, from 1 to most.
+func queryCount(r *http.Request, name string, def, most int) (int, error) {
+	s := r.URL.Query().Get(name)
+	if s == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return 0, refuse(http.StatusBadRequest, "%s is a number, not %q", name, s)
+	}
+	return max(1, min(most, n)), nil
 }
 
 func instanceOf(r *http.Request, name string) (string, error) {
@@ -423,7 +437,7 @@ func (o *Orchestrator) getFootprint(w http.ResponseWriter, r *http.Request) erro
 	if err != nil {
 		return err
 	}
-	reports, err := queryInt(r, "reports", 64, 1, 1024)
+	reports, err := queryCount(r, "reports", 64, 1024)
 	if err != nil {
 		return err
 	}
@@ -433,7 +447,7 @@ func (o *Orchestrator) getFootprint(w http.ResponseWriter, r *http.Request) erro
 	}
 	q := r.URL.Query()
 	f := protocol.FootprintFilter{Dispatchers: q["dispatcher"], Store: q.Get("store"), Locator: q.Get("locator")}
-	page, err := o.FootprintPage(r.Context(), r.PathValue("id"), after, until, int(reports), f)
+	page, err := o.FootprintPage(r.Context(), r.PathValue("id"), after, until, reports, f)
 	if err != nil {
 		return err
 	}
@@ -463,11 +477,11 @@ func (o *Orchestrator) getEvents(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	limit, err := queryInt(r, "limit", 100, 1, 1000)
+	limit, err := queryCount(r, "limit", 100, 1000)
 	if err != nil {
 		return err
 	}
-	feed, err := o.Events(r.Context(), since, int(limit), r.URL.Query()["group"]...)
+	feed, err := o.Events(r.Context(), since, limit, r.URL.Query()["group"]...)
 	if err != nil {
 		return err
 	}

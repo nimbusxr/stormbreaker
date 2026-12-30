@@ -150,7 +150,7 @@ func addService(sc *core.Scenario, a core.Args) error {
 	}
 	svc := &Service{Name: a.String(0), MinimumWindow: 30 * time.Second}
 	for _, p := range pairs {
-		v := sc.Suite().Interpolate(p.Value)
+		v := p.Value
 		switch p.Key {
 		case "url":
 			for _, src := range strings.Split(v, ",") {

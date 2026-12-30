@@ -27,7 +27,7 @@ jobs:
   # run of the pull request tested the very same tree (scripts/ci-tested.sh). A push to main runs
   # no tests (tests is false): it refreshes the caches pull requests read.
   changes:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
       actions: read # the pull request's passing runs, for the merge queue
@@ -38,7 +38,7 @@ jobs:
       workflows: ${{ steps.changes.outputs.workflows }}
       tests: ${{ steps.changes.outputs.tests }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 2
           persist-credentials: false
@@ -68,13 +68,13 @@ jobs:
           retention-days: 30
 
   hygiene:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
           install_args: "aqua:gitleaks/gitleaks"
           # Tools are cached from main only: pull requests read them.
@@ -86,12 +86,12 @@ jobs:
   lint:
     needs: changes
     if: needs.changes.outputs.go == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
           install_args: "go golangci-lint"
           # Tools are cached from main only: pull requests read them.
@@ -99,6 +99,7 @@ jobs:
       - uses: ./.github/actions/go-cache
         with:
           build: lint
+          keeps-modules: "true"
           extra-paths: ~/.cache/golangci-lint
       - run: go mod tidy -diff
       - name: generated files are up to date
@@ -126,13 +127,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest, windows-latest]
+        os: [ubuntu-26.04, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
           install_args: "go aqua:gotestyourself/gotestsum"
           # Tools are cached from main only: pull requests read them.
@@ -140,6 +141,7 @@ jobs:
       - uses: ./.github/actions/go-cache
         with:
           build: test
+          keeps-modules: ${{ runner.os != 'Linux' }}
       # On main the tests are only built: their build cache is what pull requests read.
       - name: the tests, built
         run: go test -race -run '^$' ./...
@@ -160,12 +162,12 @@ jobs:
     if: needs.changes.outputs.go == 'true'
     # CGO_ENABLED=0 must keep working for every release target. Built with -trimpath like
     # GoReleaser, so release-check and the release dry run reuse this job's build cache.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
           install_args: "go"
           # Tools are cached from main only: pull requests read them.
@@ -187,13 +189,13 @@ jobs:
   release-check:
     needs: changes
     if: needs.changes.outputs.go == 'true' && needs.changes.outputs.tests == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
           install_args: "go goreleaser"
           # Tools are cached from main only: pull requests read them.
@@ -207,18 +209,18 @@ jobs:
   workflows:
     needs: changes
     if: needs.changes.outputs.workflows == 'true' && needs.changes.outputs.tests == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
           install_args: "aqua:rhysd/actionlint"
           # Tools are cached from main only: pull requests read them.
           cache_save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: mise exec aqua:rhysd/actionlint -- actionlint
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
       # Security audit of every workflow (template injection, permissions, pinning...).
@@ -229,7 +231,7 @@ jobs:
   ci-ok:
     if: always()
     needs: [changes, hygiene, lint, workflows, test, cross-build, release-check]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - name: all jobs passed
         run: |

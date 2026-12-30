@@ -225,7 +225,7 @@ func steps() []core.StepDef {
 				if err != nil {
 					return err
 				}
-				v := sc.Suite().Interpolate(a.String(2))
+				v := a.String(2)
 				switch field {
 				case "path":
 					b.pathSet[a.String(1)] = v
