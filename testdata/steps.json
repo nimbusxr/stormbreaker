@@ -1,6 +1,11 @@
 [
   {
     "pack": "stormbreaker-core",
+    "id": "stormbreaker.run.creates",
+    "expr": "the run creates {string} in {word} at {word}"
+  },
+  {
+    "pack": "stormbreaker-core",
     "id": "stormbreaker.run.ready",
     "expr": "the run is ready"
   },

@@ -19,7 +19,7 @@ Stormbreaker is in beta. These are the open problems, roughly in order.
 
 - **Dispatchers in other languages**, for teams that write cleanup in Java, Python or a script, held to a conformance kit that any dispatcher must pass.
 - **Runs larger than one runner.** Streams already generate any range of keys, and ranges reassemble into the whole. Still missing: whatever decides the shards, starts them and gathers one verdict.
-- **Larger events at a million a second.** Generating 1 KB events tops out near 770,000 a second on 16 cores, and a million of them a second is 1 GB/s, which needs a real cluster to test.
+- **Larger events at a million a second.** 8 cores generate and publish 547,000 events of 1 KB a second. A million is 1 GB/s, which needs a real cluster to test.
 - **Distinct identities at large scale.** A cleanup that must count distinct identities, such as one waiting for every declared record to appear, holds them in memory today.
 - **Guardrails on errors and latency.** A load already stops when its target or its driver falls behind. Stopping on an error rate or a latency is still to come, as is a rate check before a run starts.
 - **Mocks primed per run**, with their stubs in the footprint.

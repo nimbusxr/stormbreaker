@@ -110,13 +110,16 @@ func (s *service) get(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(p)
 }
 
-// put is the admin door's prepare: an idempotent upsert.
+// put is the admin door's prepare: idempotent, and without a parcel in its body it leaves one that is
+// already there as it is, as a run can declare a parcel after it registered it.
 func (s *service) put(w http.ResponseWriter, r *http.Request) {
 	p := Parcel{}
-	_ = json.NewDecoder(r.Body).Decode(&p)
+	given := json.NewDecoder(r.Body).Decode(&p) == nil
 	p.Reference = r.PathValue("reference")
 	s.mu.Lock()
-	s.parcels[p.Reference] = p
+	if _, there := s.parcels[p.Reference]; given || !there {
+		s.parcels[p.Reference] = p
+	}
 	s.mu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
 }

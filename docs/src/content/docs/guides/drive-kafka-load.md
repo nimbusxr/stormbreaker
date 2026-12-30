@@ -22,7 +22,7 @@ Event *i* is due at *i*/rate seconds, whatever the events before it are doing, a
 Two guardrails stop a publish that is no longer the one declared:
 
 - **The cluster is not keeping up.** When more than `maxInFlight` events (default a second's events, and at least 50,000) are in flight, the publish stops and fails.
-- **The driver is not keeping up.** When events leave more than `maxDrift` (default 1s) after their due time, for five seconds in a row, the publish stops and fails. One process publishes a million small JSON events a second, on about 5 cores, if the brokers take them ([scale](/explanations/scale/)). `maxDrift: off` turns this guardrail off.
+- **The driver is not keeping up.** When events leave more than `maxDrift` (default 1s) after their due time, for five seconds in a row, the publish stops and fails. One process publishes 950,000 small JSON events a second on 8 cores, if the brokers take them ([scale](/explanations/scale/#one-runners-traffic)). `maxDrift: off` turns this guardrail off.
 
 ```yaml title="axx.yaml"
 packs:

@@ -19,7 +19,7 @@ A pack is a Go module with a `Pack()` function, written against [axx's pack API]
 A traffic pack keeps three rules:
 
 - **Declare before sending.** Bind the stream to the run: that declares every identity its records will create, before any is sent.
-- **Wait at the gate.** Register the steps that send, so stormbreaker-core holds them back until the run is ready.
+- **Wait at the gate.** stormbreaker-core holds back every step a scenario has under a `When` until the run is ready. Register the steps that send, so that they are held under a `Given` too.
 - **Open model.** Send with `arrival.Run`, at the declared rate, whatever the target is doing.
 
 ```go title="pack.go"
@@ -84,7 +84,7 @@ func send(sc *core.Scenario, a core.Args) error {
 
 `arrival.Run` stops with `arrival.ErrOverloaded` when too many calls are in flight, and with `arrival.ErrBehind` when calls keep leaving late. Either way, the load it reports is not the load that was asked for, and the step fails. `Warm` sends the first call, and waits for it, before the clock starts, so a client that connects on its first call is connected before the rate applies.
 
-Past about 100,000 calls a second, a goroutine for each call and one goroutine generating the records become the limit. `arrival.RunBatches` lets calls go in batches a millisecond apart, and `streams.Chunks` generates those batches on several CPUs, in order. stormbreaker-kafka uses both.
+Past about 100,000 calls a second, a goroutine for each call and one goroutine generating the records become the limit. `arrival.RunBatches` lets calls go in batches a millisecond apart. `streams.Chunks` generates records on several CPUs, in order, and `arrival.Batches` cuts them into batches of `arrival.BatchSize(rate)`. stormbreaker-rest and stormbreaker-kafka use all of them.
 
 ## A metrics pack
 

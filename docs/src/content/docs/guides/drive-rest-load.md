@@ -34,7 +34,9 @@ Two guardrails stop a load that is no longer the one declared:
 
 ## Connections
 
-Requests share a pool of connections, at most `maxConnections` (default 512). A load balancer spreads hundreds of connections across the service's replicas as it spreads its users'. Past the pool, a request waits for a connection, and its latency says so. One process sends 100,000 requests a second this way ([scale](/explanations/scale/)).
+Requests share a pool of connections, at most `maxConnections` (default 512). A load balancer spreads hundreds of connections across the service's replicas as it spreads its users'. Past the pool, a request waits for a connection, and its latency says so. One process sends 285,000 requests a second this way on 8 cores ([scale](/explanations/scale/#one-runners-traffic)).
+
+A service's certificate is verified as axx's own REST steps verify it: `packs.rest.tls.verify: false` in `axx.yaml` turns that off for a load too.
 
 `connections: fresh` opens a connection for each request instead. It runs out of the machine's ports past a few thousand requests a second.
 
@@ -64,6 +66,8 @@ A smoke test written with axx's rest steps can join a run too. Name where its pa
 ```gherkin
 Given the requests on parcels are identified by $.reference,$.pieces[*].id
 ```
+
+For an identity that is not in a payload, such as one the service answers with, see [when a smoke writes](/guides/smoke-after-rollout/#when-a-smoke-writes).
 
 Without a value, a bodyless load sends the same request many times:
 

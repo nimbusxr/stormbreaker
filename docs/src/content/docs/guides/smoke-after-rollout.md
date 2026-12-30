@@ -20,17 +20,46 @@ Without stormbreaker's tags it opens no run: it runs in a bubble, and nobody can
 
 ## When a smoke writes
 
-A smoke test that writes (it registers a parcel, say) creates data in a shared environment. Tag it, and say where its identities are, and it is declared and cleaned up like any run:
+A smoke test that writes (it registers a parcel, say) creates data in a shared environment. Tag it, so that it opens a run, and say what it creates. The team's dispatcher then cleans that up, like any run's.
 
-```gherkin nocheck
+axx's own steps send the request, and stormbreaker does not guess which value in it is an identity. The scenario says so, in one of three ways.
+
+**The request holds it.** Say where, before the request is executed. Every request staged by hand is then read before it is sent:
+
+```gherkin
 @stormbreaker-group/delivery
 Scenario: A parcel is registered
   Given the parcels service with the following properties:
     | url | ${env:PARCELS_URL} |
   And the requests are identified by $.reference
   And a POST request to /parcels
-  ...
+  And a request payload using an application/json empty content template
+  And the request payload property reference is "PCL-70031518"
+  When the request is executed
+  Then the response status code is 202
 ```
+
+Kafka events have the same: `the depot-scans kafka events are identified by the payload $.scanId`, or `by the header trace-id`.
+
+**The scenario knows it, and no step can read it.** It is in the URL, or a step of another axx pack sends it (gRPC, GraphQL, a queue). Name it:
+
+```gherkin
+Given the run creates "CLM-20418" in claims at /claims
+```
+
+**The service makes it up.** Keep the value where the scenario checks the answer, then name it:
+
+```gherkin
+Then the response payload properties are:
+  | id | $>claim |
+And the run creates "${var:claim}" in claims at /claims
+```
+
+An identity named after its record exists is still cleaned up. The dispatcher's `Prepare` runs for it too, though, so it finds the record already there: it must not fail on it, or write over it.
+
+`in` is the store the dispatcher looks in, and `at` is the place in it. For a request, these are the service's name and the request's path.
+
+A scenario that sends a `POST`, `PUT` or `PATCH`, or publishes an event, and has declared nothing by then gets a warning in its log: nobody would clean up what it creates.
 
 ## Practice
 

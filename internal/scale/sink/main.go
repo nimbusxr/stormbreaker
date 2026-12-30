@@ -12,6 +12,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -43,7 +44,7 @@ func main() {
 	cert := flag.String("cert", "", "the file to write the certificate to")
 	names := flag.String("names", "127.0.0.1,localhost", "the hosts the certificate is for")
 	flag.Parse()
-	ln, err := net.Listen("tcp", *addr)
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", *addr)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -81,7 +82,7 @@ func serveLean(ln net.Listener) error {
 		}
 		go func() {
 			defer c.Close()
-			if err := lean(c); err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+			if err := lean(c); !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
 				log.Print(err)
 			}
 		}()
@@ -94,7 +95,7 @@ var (
 	countPath     = []byte("GET /count ")
 )
 
-// lean answers one connection's requests. It reads bodies with a Content-Length only, which is all
+// lean answers one connection's requests until it fails, or ends (io.EOF). It reads bodies with a Content-Length only, which is all
 // the driver sends.
 func lean(c net.Conn) error {
 	r := bufio.NewReaderSize(c, 32<<10)
