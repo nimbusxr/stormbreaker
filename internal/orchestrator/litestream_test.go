@@ -32,6 +32,10 @@ import (
 //	CGO_ENABLED=0 GOOS=linux go test -tags scale -c -o work/orchestrator.test ./internal/orchestrator
 //	docker run --rm -v "$PWD/work:/work" -e STORMBREAKER_BIN=/work/stormbreaker --entrypoint /work/orchestrator.test \
 //	  litestream/litestream:0.5.21 -test.run Litestream -test.v
+//
+// The copy goes to a directory, or to the S3 bucket in STORMBREAKER_BUCKET (s3://name), which has to be
+// there. STORMBREAKER_BUCKET_ENDPOINT is where a store other than AWS's answers, such as floci's
+// container on the same Docker network: http://floci:4566, with any credentials and AWS_REGION set.
 func TestLitestreamCopiesARunningOrchestrator(t *testing.T) {
 	litestream, err := exec.LookPath("litestream")
 	bin := os.Getenv("STORMBREAKER_BIN")
@@ -42,7 +46,14 @@ func TestLitestreamCopiesARunningOrchestrator(t *testing.T) {
 	work := t.TempDir()
 	db := filepath.Join(work, "o.db")
 	config := filepath.Join(work, "litestream.yml")
-	if err := os.WriteFile(config, []byte(fmt.Sprintf("dbs:\n  - path: %s\n    replica:\n      type: file\n      path: %s\n", db, filepath.Join(work, "bucket"))), 0o600); err != nil {
+	replica := fmt.Sprintf("      type: file\n      path: %s\n", filepath.Join(work, "bucket"))
+	if bucket := os.Getenv("STORMBREAKER_BUCKET"); bucket != "" {
+		replica = fmt.Sprintf("      url: %s/%s\n", bucket, fmt.Sprintf("orchestrator-%d", time.Now().UnixNano()))
+		if endpoint := os.Getenv("STORMBREAKER_BUCKET_ENDPOINT"); endpoint != "" {
+			replica += fmt.Sprintf("      endpoint: %s\n      force-path-style: true\n", endpoint)
+		}
+	}
+	if err := os.WriteFile(config, []byte(fmt.Sprintf("dbs:\n  - path: %s\n    replica:\n%s", db, replica)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	addr := freeAddr(t)
