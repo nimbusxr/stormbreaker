@@ -3,7 +3,7 @@ title: Drive Kafka load
 description: Publish a stream's records as whole Kafka records through a real topic at a declared rate, serialized as axx's publish steps serialize them.
 ---
 
-stormbreaker-kafka publishes a stream's records as whole Kafka records (key, value, headers), through a Kafka service that axx's kafka pack registered:
+stormbreaker-kafka ([install it](/guides/install/#the-packs)) publishes a stream's records as whole Kafka records (key, value, headers), through a Kafka service that axx's kafka pack registered:
 
 ```gherkin
 Given the events kafka service with the following properties:

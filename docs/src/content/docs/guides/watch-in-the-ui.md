@@ -14,6 +14,8 @@ It only reads, and it is optional: its own process, beside the orchestrator, or 
 
 ## Run it
 
+With the [`stormbreaker` command](/guides/install/#the-command):
+
 ```sh
 stormbreaker ui serve --environment staging=http://orchestrator:8080 --token "$UI_TOKEN"
 ```
@@ -26,7 +28,7 @@ It prints the link to open, as this machine reaches it: `stormbreaker UI: http:/
 | `--token` | `STORMBREAKER_TOKEN` | none | a token that may read the orchestrators |
 | `--addr` | `STORMBREAKER_UI_ADDR` | `:8095` | where it listens |
 
-Or the image, `ghcr.io/nimbusxr/stormbreaker-ui`, which serves on 8095 and keeps nothing.
+Or [the image](/guides/install/#the-images), `ghcr.io/nimbusxr/stormbreaker-ui`, which serves on 8095 and keeps nothing.
 
 ## Who may connect
 

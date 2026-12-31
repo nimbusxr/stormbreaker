@@ -93,7 +93,7 @@ The lab's dispatchers, `examples/dispatchers/`, are complete examples: one prepa
 | `STORMBREAKER_ADDR` | where it listens (default `:8090`) |
 | `STORMBREAKER_REASSERT` | how often it renews its lease and reports afresh (default `10s`) |
 
-Run one per app per environment. Where your state is partitioned, run one per partition: each instance prepares and cleans up what is its own. An app with nothing to prepare or clean up can run the stock image, `ghcr.io/nimbusxr/stormbreaker-dispatcher`, which takes part and reports prepared, then completed.
+Run one per app per environment. Where your state is partitioned, run one per partition: each instance prepares and cleans up what is its own. An app with nothing to prepare or clean up can run [the stock image](/guides/install/#the-images), `ghcr.io/nimbusxr/stormbreaker-dispatcher`, which takes part and reports prepared, then completed.
 
 ## Other languages
 

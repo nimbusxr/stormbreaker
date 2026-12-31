@@ -5,7 +5,7 @@ description: Install the stormbreaker command with Homebrew, an install script f
 
 Stormbreaker comes in three parts:
 
-- **packs** for axx, which a suite lists;
+- **packs** for [axx](https://axx.nimbusxr.us/guides/install/), which a suite lists;
 - **three images**, the orchestrator, the dispatcher and the UI;
 - **a command**, `stormbreaker`, which serves all three and works with streams.
 

@@ -131,7 +131,7 @@ A vendor that only reports percentiles, and not buckets, cannot be merged honest
 
 ## Use it
 
-List it in the suite's `axx-packs.yaml` by module path, after stormbreaker-core:
+List it in the suite's `axx-packs.yaml` by module path, after stormbreaker-core ([its packs](/guides/install/#the-packs)):
 
 ```yaml title="axx-packs.yaml"
 packs:

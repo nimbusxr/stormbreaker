@@ -62,6 +62,8 @@ metadata:
 
 ## Check a stream
 
+With the [`stormbreaker` command](/guides/install/#the-command):
+
 ```sh
 stormbreaker streams lint parcel-lifecycle --root data          # generates, and checks no two keys share an identity
 stormbreaker streams generate parcel-lifecycle --root data --run run-1 --to 3

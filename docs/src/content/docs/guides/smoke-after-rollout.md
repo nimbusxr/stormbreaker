@@ -20,7 +20,7 @@ Without stormbreaker's tags it opens no run: it runs in a bubble, and nobody can
 
 ## When a smoke writes
 
-A smoke test that writes (it registers a parcel, say) creates data in a shared environment. Tag it, so that it opens a run, and say what it creates. The team's dispatcher then cleans that up, like any run's.
+A smoke test that writes (it registers a parcel, say) creates data in a shared environment. List stormbreaker-core in the suite's packs ([install it](/guides/install/#the-packs)), tag the scenario so that it opens a run, and say what it creates. The team's dispatcher then cleans that up, like any run's.
 
 axx's own steps send the request, and stormbreaker does not guess which value in it is an identity. The scenario says so, in one of three ways.
 

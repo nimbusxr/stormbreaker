@@ -3,7 +3,7 @@ title: Drive REST load
 description: Send a stream's records as HTTP requests through a service's real front door, open-model, at a declared rate, and judge the client's view.
 ---
 
-stormbreaker-rest turns a stream's records into requests to a service that axx's rest pack registered:
+stormbreaker-rest ([install it](/guides/install/#the-packs)) turns a stream's records into requests to a service that axx's rest pack registered:
 
 ```gherkin
 Given the parcels service with the following properties:

@@ -11,6 +11,8 @@ The lab is two teams' services, each with its dispatcher, an orchestrator, and a
 - Go, at the version the repository pins (`mise install` gives it to you).
 - A clone of the repository: `git clone https://github.com/nimbusxr/stormbreaker`.
 
+Stormbreaker itself needs no installing here: the lab builds it from the clone. For a suite of your own, [install it](/guides/install/).
+
 ## Start the lab
 
 From the repository, start the lab on one machine:
