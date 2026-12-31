@@ -34,7 +34,7 @@ Two guardrails stop a load that is no longer the one declared:
 
 ## Connections
 
-Requests share a pool of connections, at most `maxConnections` (default 512). A load balancer spreads hundreds of connections across the service's replicas as it spreads its users'. Past the pool, a request waits for a connection, and its latency says so. One process sends 285,000 requests a second this way on 8 cores ([scale](/explanations/scale/#one-runners-traffic)).
+Requests share a pool of connections, at most `maxConnections` (default 512). A load balancer spreads hundreds of connections across the service's replicas as it spreads its users'. Past the pool, a request waits for a connection, and its latency says so. One process sends 320,000 requests a second this way on 8 cores ([scale](/explanations/scale/#one-runners-traffic)).
 
 A service's certificate is verified as axx's own REST steps verify it: `packs.rest.tls.verify: false` in `axx.yaml` turns that off for a load too.
 

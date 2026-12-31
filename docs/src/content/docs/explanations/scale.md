@@ -14,7 +14,7 @@ One orchestrator serves a whole environment, and a scenario's traffic comes from
 | Dispatcher instances | 6,900 | several thousand |
 | Time stormbreaker adds to a run | 0.3 s for the gate to open, 0.5 s to close after cleanup | about a second, plus your dispatchers' own work |
 | Largest run | 1 billion identities | hundreds of millions |
-| Traffic from one runner | 285,000 HTTP requests a second, or 950,000 Kafka events, on 8 cores ([by cores and size](#one-runners-traffic)) | about 20,000 HTTP requests a second, or 60,000 small Kafka events, for each vCPU |
+| Traffic from one runner | 320,000 HTTP requests a second, or 1,430,000 Kafka events, on 8 cores ([by cores and size](#one-runners-traffic)) | about 20,000 HTTP requests a second, or 60,000 small Kafka events, for each vCPU |
 | Orchestrator memory | under 900 MiB | 2 GiB |
 
 The closed environment is one machine, an Apple M4 Max, with the orchestrator in a Linux container limited to 2 CPUs and 2 GiB. Thousands of dispatcher instances reach it over a container network, but they are stand-ins, not your services. In a real environment, cloud vCPUs are slower, network storage takes longer to commit a write, and your dispatchers' prepare and cleanup take as long as your systems do. The planning column leaves room for all three.
@@ -32,14 +32,14 @@ The highest rate held, by the runner's cores:
 
 | Cores | HTTP, 140 B | HTTP, 1 KB | HTTPS, 140 B | Kafka, 140 B | Kafka, 1 KB |
 |---|---|---|---|---|---|
-| 1 | 42,000 | 38,000 | 43,000 | 162,000 | 89,000 |
-| 2 | 74,000 | 71,000 | 68,000 | 257,000 | 145,000 |
-| 4 | 157,000 | 144,000 | 137,000 | 467,000 | 325,000 |
-| 8 | 285,000 | 247,000 | 247,000 | 948,000 | 547,000 |
+| 1 | 59,000 | 56,000 | 51,000 | 261,000 | 196,000 |
+| 2 | 99,000 | 89,000 | 74,000 | 413,000 | 319,000 |
+| 4 | 187,000 | 174,000 | 151,000 | 882,000 | 596,000 |
+| 8 | 320,000 | 298,000 | 285,000 | 1,432,000 | 1,047,000 |
 
-Requests and events a second, as JSON. Held means that every one left on schedule and was answered: at least 98% of the rate asked for, and 99% of them within 20 ms of their due time for HTTP. For Kafka, every event was then counted in the topic. In Avro, 8 cores published 450,000 small events a second.
+Requests and events a second, as JSON. Held means that every one left on schedule and was answered: at least 98% of the rate asked for, and 99% of them within 20 ms of their due time for HTTP. For Kafka, every event was then counted in the topic. In Avro, 8 cores published 700,000 small events a second, the highest rate tried.
 
-Held for a minute, 8 cores sent 240,000 HTTP requests a second, with a p99 latency of 10 ms, or 850,000 Kafka events.
+Held for a minute, 8 cores sent 270,000 HTTP requests a second, with a p99 latency of 14 ms, or 1,200,000 Kafka events.
 
 The runner had its cores to itself, in a Linux container, and what it sent to had 8 others: a server that only answers, or one Kafka broker without replicas. So this is the most a runner of that size sends, not what a service takes. A real service's latency does not lower the rate, but it takes connections: `maxConnections` divided by the latency is the most requests a second ([connections](/guides/drive-rest-load/#connections)).
 
@@ -49,7 +49,7 @@ Past these rates, most of an HTTP load's CPU goes to Go's HTTP client and the ne
 
 - **The orchestrator:** 2 vCPUs, 2 GiB and an SSD volume serve the environment above. Size the volume for about 40 bytes for each claim, kept for 72 hours: a run of 60 million identities with one team deriving from them comes to about 7 GB ([size its volume](/guides/deploy-the-orchestrator/#size-its-volume)).
 - **The readiness timeout:** your largest run's. Sixty million identities opened their gate in under 2.5 minutes on 2 CPUs; allow 5 to 10 minutes for each hundred million.
-- **Runners:** one vCPU for each 20,000 HTTP requests a second, or each 60,000 small Kafka events. That is about half of what a core did above, as a cloud vCPU is often half a core, and a slower one.
+- **Runners:** one vCPU for each 20,000 HTTP requests a second, or each 60,000 small Kafka events. That is half of what a core did above, or less, as a cloud vCPU is often half a core, and a slower one.
 
 ## How it was measured
 
