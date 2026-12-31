@@ -34,6 +34,13 @@ var (
 	asSuite      = func(o *Orchestrator, r *http.Request, p *Principal) error {
 		return o.mayRunAsSuite(r.Context(), p, r.PathValue("id"))
 	}
+	// Anyone who takes part in runs may hold a record, and hand it back; one who only reads may not.
+	asHolder = func(_ *Orchestrator, _ *http.Request, p *Principal) error {
+		if p.Admin || len(p.Suites) > 0 || len(p.Dispatchers) > 0 {
+			return nil
+		}
+		return forbidden(p, "hand back a run's record")
+	}
 	asReporter = func(o *Orchestrator, r *http.Request, p *Principal) error {
 		return o.mayReportAs(r.Context(), p, r.PathValue("id"), r.PathValue("name"))
 	}
@@ -60,6 +67,11 @@ var routes = []route{
 	{method: http.MethodPost, path: "/runs/{id}/events", may: asSuite, handler: (*Orchestrator).postEvent},
 	{method: http.MethodPost, path: "/runs/{id}/heartbeat", may: asSuite, handler: (*Orchestrator).postHeartbeat},
 	{method: http.MethodPost, path: "/runs/{id}/streams", may: asSuite, handler: (*Orchestrator).postStream},
+	{method: http.MethodPut, path: "/runs/{id}/streams/{stream}/source", may: asSuite, handler: (*Orchestrator).putStreamSource},
+	// A record is sealed: whoever reads it learns nothing, and only the orchestrator could have made
+	// the one that comes back.
+	{method: http.MethodGet, path: "/runs/{id}/record", handler: (*Orchestrator).getRecord},
+	{method: http.MethodPut, path: "/runs/{id}/record", may: asHolder, handler: (*Orchestrator).putRecord},
 	{method: http.MethodPut, path: "/runs/{id}/progress", may: asSuite, handler: (*Orchestrator).putProgress},
 	{method: http.MethodGet, path: "/runs/{id}/progress", handler: (*Orchestrator).getProgress},
 	{method: http.MethodPost, path: "/runs/{id}/dispatchers/{name}/status", may: asDispatcher, handler: (*Orchestrator).postStatus},
@@ -76,6 +88,7 @@ func (o *Orchestrator) Handler() http.Handler {
 	mux := http.NewServeMux()
 	for _, rt := range routes {
 		mux.HandleFunc(rt.method+" "+rt.path, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set(protocol.StartHeader, o.start)
 			err := func() error {
 				if rt.open {
 					return nil
@@ -396,6 +409,42 @@ func (o *Orchestrator) postStream(w http.ResponseWriter, r *http.Request) error 
 	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil
+}
+
+func (o *Orchestrator) putStreamSource(w http.ResponseWriter, r *http.Request) error {
+	var req protocol.StreamSource
+	if err := readJSON(r, &req); err != nil {
+		return err
+	}
+	kept, err := o.SetStreamSource(r.Context(), r.PathValue("id"), r.PathValue("stream"), req)
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, http.StatusOK, kept)
+}
+
+func (o *Orchestrator) getRecord(w http.ResponseWriter, r *http.Request) error {
+	rec, err := o.Record(r.Context(), r.PathValue("id"))
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, http.StatusOK, rec)
+}
+
+func (o *Orchestrator) putRecord(w http.ResponseWriter, r *http.Request) error {
+	var req protocol.RunRecord
+	if err := readJSON(r, &req); err != nil {
+		return err
+	}
+	by := req.By
+	if blank(by) {
+		by = principalOf(r).Name
+	}
+	run, err := o.RestoreRun(r.Context(), r.PathValue("id"), req.Sealed, by)
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, http.StatusOK, run)
 }
 
 func (o *Orchestrator) postStatus(w http.ResponseWriter, r *http.Request) error {

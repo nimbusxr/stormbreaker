@@ -89,6 +89,10 @@ type Run struct {
 	WindowTo   *time.Time
 	// Failed and Abandoned say why a run is being cleaned up early.
 	Failed, Abandoned bool
+	// Restored is whether the orchestrator put the run together again after it lost its storage, or
+	// started again (ADR 0029). Its prepare rounds may then run while its traffic flows, or once some
+	// of it is cleaned up: declare as ever, and write only what is not there.
+	Restored bool
 
 	footprint dispatcher.Footprint
 	self      string // the dispatcher's name
@@ -190,7 +194,7 @@ type Hooks struct {
 func view(run *protocol.Run, fp dispatcher.Footprint, self string) *Run {
 	return &Run{
 		ID: run.ID, Group: run.Group, Streams: run.Streams, WindowFrom: run.WindowFrom, WindowTo: run.WindowTo,
-		Failed: run.Failed, Abandoned: run.Abandoned, footprint: fp, self: self,
+		Failed: run.Failed, Abandoned: run.Abandoned, Restored: run.Restored, footprint: fp, self: self,
 	}
 }
 

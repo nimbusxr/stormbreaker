@@ -64,15 +64,26 @@ func orchestratorServeCmd(app *App) *cobra.Command {
 	f.DurationVar(&cfg.CleanupHold, "cleanup-hold", envDuration("STORMBREAKER_CLEANUP_HOLD", 15*time.Minute), "how long a run in cleanup keeps holding its group's dispatchers before other runs may open beside it")
 	f.DurationVar(&cfg.CleanupDeadline, "cleanup-deadline", envDuration("STORMBREAKER_CLEANUP_DEADLINE", 24*time.Hour), "how long a run may stay in cleanup before it closes unfinished, naming the instances that never completed")
 	f.DurationVar(&cfg.FootprintRetention, "footprint-retention", envDuration("STORMBREAKER_FOOTPRINT_RETENTION", 72*time.Hour), "how long a closed run keeps its identities (at most --retention); its journal stays for --retention")
-	reserve := sizeFlag{n: 1 << 30}
+	reserve, limit := sizeFlag{n: 1 << 30}, sizeFlag{}
+	reserved := false
 	if v := env("STORMBREAKER_DISK_RESERVE", ""); v != "" {
-		_ = reserve.Set(v)
+		reserved = reserve.Set(v) == nil
 	}
-	f.Var(&reserve, "disk-reserve", "the room kept on the database's volume, like 5GiB: below it, no new runs or declarations are taken (0 keeps none)")
+	if v := env("STORMBREAKER_STORE_LIMIT", ""); v != "" {
+		_ = limit.Set(v)
+	}
+	f.Var(&reserve, "disk-reserve", "the room kept on the database's volume, like 5GiB: below it, no new runs or declarations are taken (0 keeps none; at most a tenth of --store-limit, unless set)")
+	f.Var(&limit, "store-limit", "the most the database may take, like 8GiB, where its volume does not say: a pod's own disk, whose limit the node enforces by evicting the pod (0 takes the volume's word)")
+	f.StringVar(&cfg.RecordKey, "record-key", env("STORMBREAKER_RECORD_KEY", ""), "a secret of at least 32 characters that seals the runs' records, which suites and dispatchers keep and hand back should the orchestrator lose its storage: set it unless the storage is one that is not lost")
 	cmd.PreRun = func(*cobra.Command, []string) {
-		cfg.DiskReserve = reserve.n
-		if reserve.n == 0 {
+		cfg.StoreLimit = limit.n
+		switch {
+		case !reserved && !f.Changed("disk-reserve"):
+			cfg.DiskReserve = 0 // the default, which knows the store limit
+		case reserve.n == 0:
 			cfg.DiskReserve = -1
+		default:
+			cfg.DiskReserve = reserve.n
 		}
 	}
 	return cmd
@@ -139,7 +150,7 @@ func serveOrchestrator(ctx context.Context, app *App, addr string, cfg orchestra
 	}()
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Serve(ln) }()
-	log.Info("orchestrator serving", "addr", ln.Addr().String(), "db", cfg.DB)
+	log.Info("orchestrator serving", "addr", ln.Addr().String(), "db", cfg.DB, "records", cfg.RecordKey != "")
 	announceOrchestrator(app, ln.Addr())
 	select {
 	case err := <-errc:

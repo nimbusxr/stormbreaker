@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -16,13 +17,33 @@ import (
 	"github.com/nimbusxr/stormbreaker/protocol"
 )
 
-// room is the volume's free bytes, looked at on every write that grows the store: one system
-// call, and a reserve smaller than a second of writes is still never overrun.
+// room is how many bytes the store may still grow by, looked at on every write that grows it: a few
+// system calls, and a reserve smaller than a second of writes is still never overrun. It is what the
+// volume has free, and what the store's limit leaves, whichever is less: a pod's own disk looks as
+// large as its node's, and the node evicts a pod that takes more than its share.
 func (o *Orchestrator) room() (uint64, bool) {
 	if o.cfg.DB == ":memory:" {
 		return 0, false
 	}
-	return volumeFree(filepath.Dir(o.cfg.DB))
+	free, ok := volumeFree(filepath.Dir(o.cfg.DB))
+	if o.cfg.StoreLimit <= 0 {
+		return free, ok
+	}
+	var used int64
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		if fi, err := os.Stat(o.cfg.DB + suffix); err == nil {
+			used += fi.Size()
+		}
+	}
+	// Pages that pruning freed are written again before the file grows.
+	if _, reusable, err := o.storeSize(context.Background()); err == nil {
+		used -= reusable
+	}
+	left := uint64(max(0, o.cfg.StoreLimit-used))
+	if !ok || left < free {
+		return left, true
+	}
+	return free, true
 }
 
 // mustHaveRoom refuses what grows the store while the volume is below the reserve. What answers
@@ -35,7 +56,7 @@ func (o *Orchestrator) mustHaveRoom(what string) error {
 	if !ok || free >= uint64(o.cfg.DiskReserve) {
 		return nil
 	}
-	return refuse(http.StatusInsufficientStorage, "the orchestrator's volume has %s free, below its reserve of %s: it takes no %s until room is made; "+
+	return refuse(http.StatusInsufficientStorage, "the orchestrator has room for %s more on its volume, below its reserve of %s: it takes no %s until room is made; "+
 		"removals, statuses and closing still go through", sizeOf(int64(free)), sizeOf(o.cfg.DiskReserve), what)
 }
 
@@ -137,6 +158,9 @@ func (o *Orchestrator) Prune(ctx context.Context) (int, error) {
 				`delete from events where run_id = ?`,
 				`delete from run_dispatchers where run_id = ?`,
 				`delete from run_streams where run_id = ?`,
+				`delete from run_sources where run_id = ?`,
+				`delete from run_source_files where run_id = ?`,
+				`delete from run_lost where run_id = ?`,
 				`delete from run_log where run_id = ?`,
 				`delete from runs where id = ?`,
 			} {

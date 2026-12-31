@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -51,6 +52,10 @@ func StatusOf(err error) int {
 	return 0
 }
 
+// ErrRestarted is a walk of a footprint the orchestrator started again in the middle of: a page's
+// cursor means nothing to another start, so the walk is made again from its beginning.
+var ErrRestarted = errors.New("the orchestrator started again while the footprint was read: read it again")
+
 // Client calls an orchestrator's API.
 type Client struct {
 	// BaseURL is the orchestrator's, e.g. http://orchestrator:8080.
@@ -59,6 +64,15 @@ type Client struct {
 	Token string
 	// HTTP sends the requests; nil means a client with a 10 second timeout.
 	HTTP *http.Client
+
+	start atomic.Value // string: the start the latest response came from
+}
+
+// Start is the start of the orchestrator the latest response came from (StartHeader), or "" before
+// there is one, or from an orchestrator that does not say.
+func (c *Client) Start() string {
+	s, _ := c.start.Load().(string)
+	return s
 }
 
 // NewClient returns a client of the orchestrator at baseURL.
@@ -112,6 +126,10 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 		return err
 	}
 	defer resp.Body.Close()
+	start := resp.Header.Get(StartHeader)
+	if start != "" {
+		c.start.Store(start)
+	}
 	if resp.StatusCode >= 300 {
 		p := &Problem{Status: resp.StatusCode, Title: http.StatusText(resp.StatusCode)}
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
@@ -130,7 +148,20 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 		*out = string(b)
 		return err
 	default:
-		return json.NewDecoder(resp.Body).Decode(out)
+		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+			return err
+		}
+		// Which start answered goes with what it answered: another request may have heard from a
+		// later one since.
+		switch out := out.(type) {
+		case *Run:
+			out.Start = start
+		case *RunRecord:
+			out.Start = start
+		case *FootprintPage:
+			out.Start = start
+		}
+		return nil
 	}
 }
 
@@ -235,6 +266,26 @@ func (c *Client) AddStream(ctx context.Context, runID string, s StreamRef) error
 	return c.do(ctx, http.MethodPost, "/runs/"+url.PathEscape(runID)+"/streams", nil, s, nil)
 }
 
+// SetStreamSource gives the orchestrator what a stream is generated from, once the suite has declared
+// all its identities at a place, and says whether the orchestrator can generate it again (ADR 0029).
+func (c *Client) SetStreamSource(ctx context.Context, runID, stream string, s StreamSource) (*StreamKept, error) {
+	var out StreamKept
+	return &out, c.do(ctx, http.MethodPut, "/runs/"+url.PathEscape(runID)+"/streams/"+url.PathEscape(stream)+"/source", nil, s, &out)
+}
+
+// Record reads a run's record, to keep and hand back should the orchestrator lose the run.
+func (c *Client) Record(ctx context.Context, runID string) (*RunRecord, error) {
+	var out RunRecord
+	return &out, c.do(ctx, http.MethodGet, "/runs/"+url.PathEscape(runID)+"/record", nil, nil, &out)
+}
+
+// Restore hands a run's record back. The orchestrator puts together what it lost of the run, and
+// changes nothing of a run it has.
+func (c *Client) Restore(ctx context.Context, r RunRecord) (*Run, error) {
+	var out Run
+	return &out, c.do(ctx, http.MethodPut, "/runs/"+url.PathEscape(r.RunID)+"/record", nil, r, &out)
+}
+
 // ReportStatus reports a dispatcher instance's status on a run.
 func (c *Client) ReportStatus(ctx context.Context, runID, dispatcher, instance string, s Status) error {
 	return c.do(ctx, http.MethodPost, "/runs/"+url.PathEscape(runID)+"/dispatchers/"+url.PathEscape(dispatcher)+"/status", instanceQuery(instance), s, nil)
@@ -273,10 +324,17 @@ func (c *Client) FootprintPage(ctx context.Context, runID string, after, until i
 func (c *Client) Footprint(ctx context.Context, runID string, f FootprintFilter) iter.Seq2[Claim, error] {
 	return func(yield func(Claim, error) bool) {
 		var after, until int64
+		var start string
 		for {
 			page, err := c.FootprintPage(ctx, runID, after, until, 64, f)
 			if err != nil {
 				yield(Claim{}, err)
+				return
+			}
+			if after == 0 && until == 0 {
+				start = page.Start
+			} else if page.Start != start {
+				yield(Claim{}, ErrRestarted)
 				return
 			}
 			for _, r := range page.Reports {

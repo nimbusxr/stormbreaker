@@ -52,7 +52,7 @@ func (o *Orchestrator) Journal(ctx context.Context, runID string) (string, error
 	}
 
 	var timeline []line
-	rows, err := o.ro.QueryContext(ctx, `select type, at from events where run_id = ? order by seq`, runID)
+	rows, err := o.ro.QueryContext(ctx, `select type, at from events where run_id = ? and type != ? order by seq`, runID, protocol.EventRecordUpdated)
 	if err != nil {
 		return "", err
 	}
@@ -228,6 +228,8 @@ func narrate(eventType string) string {
 		return "the run failed; cleanup opens for whatever was prepared"
 	case protocol.EventAbandoned:
 		return "the run was abandoned; cleanup opens all the same"
+	case protocol.EventRestored:
+		return "the run is being put together again, or has been: every instance looks at it again"
 	default:
 		return eventType
 	}

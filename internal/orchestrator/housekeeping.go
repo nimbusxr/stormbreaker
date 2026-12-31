@@ -33,9 +33,11 @@ func (o *Orchestrator) Serve(ctx context.Context) {
 	// rarely finishes, and every commit after it would try again, on the writer's time.
 	go tick(time.Second, "checkpoint", o.checkpoint)
 	go tick(2*time.Second, "readiness", o.EnforceReadiness)
-	go tick(5*time.Second, "leases", o.EnforceLeases)
+	go tick(min(5*time.Second, o.cfg.Lease/3), "leases", o.EnforceLeases)
 	// Dispatcher instances' renewals are written together, once a second (ADR 0025).
 	go tick(time.Second, "lease renewals", o.flushLeases)
+	// Runs being put together again move on (ADR 0029).
+	go tick(250*time.Millisecond, "restore", o.Restore)
 	// Progress nobody renewed goes (ADR 0027).
 	go tick(30*time.Second, "progress", o.sweepProgress)
 	// Closing is the last thing a run waits on, so look often; it is one indexed read.
@@ -93,7 +95,7 @@ func (o *Orchestrator) EnforceReadiness(ctx context.Context) error {
 // unready is why an opened run fails its readiness gate now, or "" while it may still pass.
 func (o *Orchestrator) unready(ctx context.Context, q querier, id string) (*runRow, string, error) {
 	r, err := o.runRow(ctx, q, id)
-	if err != nil || r.state != protocol.StateOpened || r.failed || r.abandoned {
+	if err != nil || r.state != protocol.StateOpened || r.failed || r.abandoned || r.restoring == restoringStreams {
 		return nil, "", err
 	}
 	ds, err := o.runDispatchers(ctx, q, id)
@@ -101,15 +103,17 @@ func (o *Orchestrator) unready(ctx context.Context, q querier, id string) (*runR
 		return nil, "", err
 	}
 	now := millis(o.now())
-	deadline := r.openedAt + o.cfg.ReadinessTimeout.Milliseconds()
+	// A run put together again waits at its gate afresh.
+	since := max(r.openedAt, r.restoringSince.Int64)
+	deadline := since + o.cfg.ReadinessTimeout.Milliseconds()
 	for _, d := range ds {
 		if !d.required || d.state == protocol.InstancePrepared || d.state == protocol.InstanceCompleted {
 			continue
 		}
 		who := d.name + "/" + d.instance
-		lastSign := r.openedAt
+		lastSign := since
 		if d.lastReportAt.Valid {
-			lastSign = d.lastReportAt.Int64
+			lastSign = max(lastSign, d.lastReportAt.Int64)
 		}
 		// Silence counts from when this process started at the earliest: while it was down,
 		// nobody could report.
@@ -169,8 +173,8 @@ func (o *Orchestrator) markLapsed(ctx context.Context) error {
 			join runs r on r.id = rd.run_id
 			left join dispatchers d on d.name = rd.name and d.instance = rd.instance
 			where r.state != ? and rd.state not in (?, ?)
-			and ((d.lease_expires_at is null and ?) or (d.lease_expires_at <= ? and d.lease_expires_at > ?))`,
-			protocol.StateClosed, protocol.InstanceCompleted, protocol.InstanceUnreachable, missing, millis(o.now()), since)
+			and ((d.lease_expires_at is null and ? and coalesce(r.restoring_since, 0) <= ?) or (d.lease_expires_at <= ? and d.lease_expires_at > ?))`,
+			protocol.StateClosed, protocol.InstanceCompleted, protocol.InstanceUnreachable, missing, millis(o.now().Add(-o.cfg.Lease)), millis(o.now()), since)
 		if err != nil {
 			return nil, err
 		}
@@ -248,7 +252,8 @@ func (o *Orchestrator) closeUnfinished(ctx context.Context) error {
 					open = append(open, d.name+"/"+d.instance)
 				}
 			}
-			res, err := tx.ExecContext(ctx, `update runs set state = ?, closed_at = ?, unfinished = 1, released = 1 where id = ? and state = ?`,
+			o.recordsHeld.drop(id)
+			res, err := tx.ExecContext(ctx, `update runs set state = ?, closed_at = ?, unfinished = 1, released = 1, restoring = 0 where id = ? and state = ?`,
 				protocol.StateClosed, millis(o.now()), id, protocol.StateCleanup)
 			if err != nil {
 				return err

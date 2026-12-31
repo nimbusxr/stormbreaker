@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -63,6 +64,9 @@ type Config struct {
 	// Progress is how often the run's progress goes to the orchestrator, for the UI (default
 	// 1s; 0 sends only the last): ADR 0027.
 	Progress string `json:"progress"`
+	// Records is the directory the runs' records are kept in until they close, relative to axx.yaml
+	// (default .axx/stormbreaker), for `stormbreaker runs restore`: ADR 0029.
+	Records string `json:"records"`
 }
 
 type settings struct {
@@ -72,6 +76,7 @@ type settings struct {
 	heartbeat, poll   time.Duration
 	progress          time.Duration
 	fixtures          string
+	records           string
 	lintLimit         int64
 }
 
@@ -91,6 +96,15 @@ func load(s *core.Suite) (*settings, error) {
 			st.fixtures = f
 			if !filepath.IsAbs(f) {
 				st.fixtures = filepath.Join(s.ProjectDir(), f)
+			}
+		}
+		if s.ProjectDir() != "" {
+			st.records = filepath.Join(s.ProjectDir(), ".axx", "stormbreaker")
+		}
+		if d := s.Interpolate(c.Records); d != "" {
+			st.records = d
+			if !filepath.IsAbs(d) {
+				st.records = filepath.Join(s.ProjectDir(), d)
 			}
 		}
 		if c.LintLimit > 0 {
@@ -120,6 +134,7 @@ type Run struct {
 	id       string
 	group    string
 	from     time.Time
+	held     holding // what it keeps for an orchestrator that loses its storage
 
 	mu        sync.Mutex
 	dirty     bool
@@ -170,15 +185,18 @@ func (r *Run) Client() *protocol.Client { return r.client }
 func (r *Run) Declare(ctx context.Context, store, locator string, identities []string) error {
 	for len(identities) > 0 {
 		n := min(len(identities), DeclareBatch)
-		if _, err := r.client.ReportFootprint(ctx, r.id, protocol.Suite, protocol.Suite, protocol.FootprintReport{Entries: []protocol.FootprintEntry{{
-			Store: store, Locator: locator, Identities: identities[:n], Resolution: protocol.ResolutionExpected,
-		}}}); err != nil {
-			return fmt.Errorf("declare the run's identities at %s:%s: %w", store, locator, err)
+		batch := identities[:n:n]
+		if r.held.issued() {
+			// Kept before it is sent: one the orchestrator takes and loses is said again.
+			batch = slices.Clone(batch)
+			r.held.mu.Lock()
+			r.held.hand = append(r.held.hand, declaration{store, locator, batch})
+			r.held.mu.Unlock()
+		}
+		if err := r.say(ctx, store, locator, "", batch); err != nil {
+			return err
 		}
 		identities = identities[n:]
-		r.mu.Lock()
-		r.dirty = true
-		r.mu.Unlock()
 	}
 	return nil
 }
@@ -208,7 +226,7 @@ func (r *Run) DeclareObserved(ctx context.Context, store, locator string, identi
 
 // AddStream records a stream the run generates records from, and its seed.
 func (r *Run) AddStream(ctx context.Context, name, seed string) error {
-	return r.client.AddStream(ctx, r.id, protocol.StreamRef{Name: name, Seed: seed})
+	return r.call(ctx, func() error { return r.client.AddStream(ctx, r.id, protocol.StreamRef{Name: name, Seed: seed}) })
 }
 
 // Bind opens the named stream (<name>.stream.yaml, under the fixtures directory) for the run:
@@ -246,7 +264,13 @@ func (r *Run) Bind(ctx context.Context, name, store, locator string) (*streams.S
 		r.sc.Log("stormbreaker: stream %s has %d keys, more than packs.%s.lintLimit (%d): its identities were not checked for collisions",
 			name, def.Count, Name, r.settings.lintLimit)
 	}
-	n, err := s.Identities(DeclareBatch, func(ids []string) error { return r.Declare(ctx, store, locator, ids) })
+	b := &binding{name: name, store: store, locator: locator, stream: s}
+	if r.held.issued() {
+		if b.source, err = r.sourceOf(path, store, locator); err != nil {
+			return nil, err
+		}
+	}
+	n, err := r.declareStream(ctx, b)
 	if err != nil {
 		return nil, err
 	}
@@ -265,7 +289,8 @@ func Observe(sc *core.Scenario, fn func(*Run) error) {
 }
 
 // Ready waits at the run's readiness gate when the run declared identities since it last
-// passed it. A run that fails, or does not open its gate in time, fails the step.
+// passed it. A run that fails, or does not open its gate in time, fails the step. While the
+// orchestrator puts the run together again, the time does not count.
 func (r *Run) Ready(ctx context.Context) error {
 	r.mu.Lock()
 	dirty := r.dirty
@@ -273,14 +298,20 @@ func (r *Run) Ready(ctx context.Context) error {
 	if !dirty {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, r.settings.readiness)
-	defer cancel()
+	deadline := time.Now().Add(r.settings.readiness)
 	for {
-		run, err := r.client.Run(ctx, r.id)
-		if err != nil && ctx.Err() == nil {
+		by, cancel := context.WithDeadline(ctx, deadline)
+		run, err := r.View(by)
+		expired := by.Err() != nil
+		cancel()
+		if err != nil && !expired {
 			return fmt.Errorf("read run %s: %w", r.id, err)
 		}
-		if run != nil && err == nil {
+		if run != nil {
+			r.keep(ctx, run)
+			if run.Restoring {
+				deadline = time.Now().Add(r.settings.readiness)
+			}
 			switch {
 			case run.Failed:
 				return core.Fail(fmt.Sprintf("run %s failed at its readiness gate", r.id), "the gate to open", run.FailReason)
@@ -293,13 +324,15 @@ func (r *Run) Ready(ctx context.Context) error {
 				return nil
 			}
 		}
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil || !time.Now().Before(deadline) {
 			waiting := "nothing it reported"
 			if run != nil && len(run.Gate.Waiting) > 0 {
 				waiting = strings.Join(run.Gate.Waiting, "; ")
 			}
 			return core.Fail(fmt.Sprintf("run %s's readiness gate did not open within %s", r.id, r.settings.readiness), "the gate to open", "waiting on "+waiting)
+		}
+		select {
+		case <-ctx.Done():
 		case <-time.After(r.settings.poll):
 		}
 	}
@@ -348,7 +381,8 @@ var configSchema = json.RawMessage(`{
     "turn": {"type": "string", "description": "How long a scenario waits to open its run while another run holds the dispatchers its group needs (default 30m): runs never overlap on a dispatcher."},
     "fixtures": {"type": "string", "description": "The directory of the fixture factories and the streams, relative to axx.yaml (default: its directory; set it to fixtures.baseDir if axx.yaml sets one)."},
     "lintLimit": {"type": "integer", "description": "The most keys a stream may have for its identities to be checked for collisions when it binds (default 1000000)."},
-    "progress": {"type": "string", "description": "How often the run's progress (its steps, load and checks) goes to the orchestrator, for whoever watches it in the UI (default 1s; 0 sends only the last)."}
+    "progress": {"type": "string", "description": "How often the run's progress (its steps, load and checks) goes to the orchestrator, for whoever watches it in the UI (default 1s; 0 sends only the last)."},
+    "records": {"type": "string", "description": "The directory each run's record is kept in until the run closes, relative to axx.yaml (default .axx/stormbreaker). Should everything that takes part in a run go away together, stormbreaker runs restore gives the orchestrator the run back from it."}
   },
   "required": ["url"],
   "additionalProperties": false
@@ -398,6 +432,8 @@ func open(sc *core.Scenario) error {
 	// A new run waits at its gate: its required dispatchers have not prepared yet, whether or not
 	// the suite declares anything.
 	r := &Run{sc: sc, client: client, settings: st, id: run.ID, group: group, from: run.WindowFrom, dirty: true}
+	r.held.start = run.Start
+	r.keep(sc.Context(), run)
 	runKey.Of(sc).run = r
 	sc.Log("stormbreaker run %s opened for group %s", r.id, group)
 	sc.Describe("stormbreaker", func() any { return map[string]any{"run": r.id, "group": group, "requires": requires} })
@@ -462,7 +498,7 @@ func (r *Run) heartbeat(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			err := r.client.Heartbeat(ctx, r.id)
+			err := r.try(ctx, func() error { return r.client.Heartbeat(ctx, r.id) })
 			if protocol.StatusOf(err) == http.StatusGone {
 				r.mu.Lock()
 				r.gone = true
@@ -638,7 +674,7 @@ func (r *Run) close() error {
 	defer r.attachJournal(ctx)
 	r.reportFinal(ctx)
 	if r.sc.Status() != "passed" {
-		err := throughRestarts(ctx, func() error { _, err := r.client.Publish(ctx, r.id, protocol.EventAbandoned); return err })
+		err := r.publish(ctx, protocol.EventAbandoned)
 		if err != nil && protocol.StatusOf(err) != http.StatusConflict {
 			r.sc.Log("stormbreaker: could not abandon run %s (its lease will expire): %v", r.id, err)
 		}
@@ -648,26 +684,33 @@ func (r *Run) close() error {
 		return err
 	}
 	for _, ev := range []string{protocol.EventTrafficComplete, protocol.EventSettled, protocol.EventCleanupReady} {
-		if err := throughRestarts(ctx, func() error { _, err := r.client.Publish(ctx, r.id, ev); return err }); err != nil {
+		if err := r.publish(ctx, ev); err != nil {
 			return fmt.Errorf("run %s: publish %s: %w", r.id, ev, err)
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, r.settings.close_)
-	defer cancel()
+	deadline := time.Now().Add(r.settings.close_)
 	for {
-		run, err := r.client.Run(ctx, r.id)
+		by, cancel := context.WithDeadline(ctx, deadline)
+		run, err := r.View(by)
+		cancel()
 		if err == nil && run.Done() {
+			r.dropRecord()
 			return verdict(run)
 		}
-		select {
-		case <-ctx.Done():
+		if err == nil {
+			r.keep(ctx, run)
+			if run.Restoring { // its cleanup waits for that, so the time does not count
+				deadline = time.Now().Add(r.settings.close_)
+			}
+		}
+		if !time.Now().Before(deadline) {
 			if run == nil {
-				return fmt.Errorf("run %s did not close within %s: %w", r.id, r.settings.close_, errors.Join(err, ctx.Err()))
+				return fmt.Errorf("run %s did not close within %s: %w", r.id, r.settings.close_, err)
 			}
 			return core.Fail(fmt.Sprintf("run %s did not close within %s of cleanup opening", r.id, r.settings.close_),
 				"every dispatcher completed", pending(run))
-		case <-time.After(r.settings.poll * 5):
 		}
+		time.Sleep(r.settings.poll * 5)
 	}
 }
 
@@ -679,6 +722,9 @@ func verdict(run *protocol.Run) error {
 	}
 	if p := pending(run); p != "" {
 		return core.Fail(fmt.Sprintf("run %s closed, but not every dispatcher cleaned up", run.ID), "every dispatcher completed", p)
+	}
+	if run.Unfinished {
+		return core.Fail(fmt.Sprintf("run %s closed unfinished", run.ID), "everything the run declared cleaned up", "some of it was not: the run's journal says what")
 	}
 	return nil
 }
@@ -755,8 +801,7 @@ func steps() []core.StepDef {
 				if err != nil {
 					return err
 				}
-				_, err = r.client.Publish(sc.Context(), r.id, protocol.EventTrafficComplete)
-				return err
+				return r.publish(sc.Context(), protocol.EventTrafficComplete)
 			},
 		},
 	}

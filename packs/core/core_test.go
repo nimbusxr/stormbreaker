@@ -42,8 +42,12 @@ func (s *sink) Attach(_ *core.Scenario, _ string, body []byte, name string) {
 }
 
 func suite(t *testing.T, url string) *core.Suite {
+	return suiteWith(t, Config{URL: url, Token: labtest.Token, Readiness: "5s", Close: "10s"})
+}
+
+func suiteWith(t *testing.T, c Config) *core.Suite {
 	t.Helper()
-	cfg, _ := json.Marshal(Config{URL: url, Token: labtest.Token, Readiness: "5s", Close: "10s"})
+	cfg, _ := json.Marshal(c)
 	return core.NewSuite(core.SuiteOptions{
 		PackConfig:  map[string]json.RawMessage{Name: cfg},
 		Interpolate: func(s string) string { return s },
