@@ -87,7 +87,7 @@ func (r *Run) progress() protocol.Progress {
 // report sends the run's progress until ctx ends: when it changes, and at least every
 // progressKeepAlive. A failed send waits for the next.
 func (r *Run) report(ctx context.Context) {
-	defer r.beats.Done()
+	defer r.reports.Done()
 	t := time.NewTicker(r.settings.progress)
 	defer t.Stop()
 	var last []byte

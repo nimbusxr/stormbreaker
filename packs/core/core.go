@@ -145,6 +145,8 @@ type Run struct {
 	gone      bool
 	stop      context.CancelFunc
 	beats     sync.WaitGroup
+	quiet     context.CancelFunc // stops the run's progress, and not its lease
+	reports   sync.WaitGroup
 	// What the other packs add to the run's progress: their streams' load, and their checks.
 	loads     map[string]func() protocol.LoadProgress
 	loadOrder []string
@@ -443,8 +445,9 @@ func open(sc *core.Scenario) error {
 	r.stop = cancel
 	r.beats.Add(1)
 	go r.heartbeat(ctx)
+	ctx, r.quiet = context.WithCancel(ctx)
 	if st.progress > 0 {
-		r.beats.Add(1)
+		r.reports.Add(1)
 		go r.report(ctx)
 	}
 	sc.OnClose("stormbreaker run "+r.id, r.close)
@@ -667,9 +670,16 @@ func unanswered(err error) bool {
 // close ends the run with its scenario. A passed scenario's run goes through cleanup and must
 // close with every dispatcher completed; a failed one's is abandoned, which cleans up too.
 // Either way the journal goes into the report. Its calls to the orchestrator wait out a restart.
+//
+// The run keeps its lease through all of it: the gate it waits at here, for what was declared last, and
+// an orchestrator that is restarting, can each take longer than the lease lasts.
 func (r *Run) close() error {
-	r.stop()
-	r.beats.Wait()
+	r.quiet() // what it says of its progress from here is the last
+	r.reports.Wait()
+	defer func() {
+		r.stop()
+		r.beats.Wait()
+	}()
 	r.warnUndeclared()
 	ctx := context.Background()
 	defer r.attachJournal(ctx)

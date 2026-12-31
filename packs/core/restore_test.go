@@ -391,7 +391,7 @@ func loseAt(t *testing.T, at string, after time.Duration, store string, gone, re
 // Saying everything again can take longer than the run's lease: the suite keeps the lease meanwhile.
 func TestALiveSuiteKeepsItsLeaseWhileItSaysEverythingAgain(t *testing.T) {
 	t.Parallel()
-	lab := labtest.New(t, recordKey, func(c *orchestrator.Config) { c.Lease = time.Second })
+	lab := labtest.New(t, recordKey, func(c *orchestrator.Config) { c.Lease = 4 * time.Second })
 	lab.Start("parcels", "east", []string{"delivery"}, dispatcher.Hooks{})
 	front := lab.Front()
 	st := suiteWith(t, Config{Token: labtest.Token, Readiness: "10s", Close: "10s", Records: t.TempDir()})
@@ -412,7 +412,7 @@ func TestALiveSuiteKeepsItsLeaseWhileItSaysEverythingAgain(t *testing.T) {
 	}
 	lab.Down()
 	lab.Lose()
-	front.Slow("/footprint/", 75*time.Millisecond) // three seconds for the forty of them
+	front.Slow("/footprint/", 150*time.Millisecond) // six seconds for the forty of them
 	lab.Up()
 	if err := r.Ready(sc.Context()); err != nil {
 		t.Fatal(err)

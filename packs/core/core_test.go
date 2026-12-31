@@ -16,6 +16,7 @@ import (
 
 	"github.com/nimbusxr/stormbreaker/internal/dispatcher"
 	"github.com/nimbusxr/stormbreaker/internal/labtest"
+	"github.com/nimbusxr/stormbreaker/internal/orchestrator"
 	"github.com/nimbusxr/stormbreaker/protocol"
 )
 
@@ -428,4 +429,39 @@ func TestAScenarioWaitsItsTurnWhileAnotherRunHoldsItsGroup(t *testing.T) {
 	}
 	sc.SetStatus("failed")
 	_ = sc.Close()
+}
+
+// A scenario that ends as its dispatchers still prepare waits for them, for longer than the run's
+// lease if it takes that: the run is the suite's until its cleanup opens.
+func TestAClosingRunKeepsItsLease(t *testing.T) {
+	t.Parallel()
+	const lease = 2 * time.Second
+	lab := labtest.New(t, func(c *orchestrator.Config) { c.Lease = lease })
+	lab.Start("parcels", "east", []string{"delivery"}, dispatcher.Hooks{Prepare: func(ctx context.Context, _ *protocol.Run, fp dispatcher.Footprint, _ dispatcher.Report) error {
+		for _, err := range fp(ctx, protocol.FootprintFilter{Dispatchers: []string{protocol.Suite}}) {
+			if err != nil {
+				return err
+			}
+			time.Sleep(3 * lease) // the one parcel takes it that long
+		}
+		return nil
+	}})
+	st := suiteWith(t, Config{URL: lab.URL, Token: labtest.Token, Readiness: "30s", Close: "30s"})
+	settings, err := load(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.heartbeat = 100 * time.Millisecond
+	sc := scenario(st, &sink{}, "@stormbreaker-group/delivery", "@stormbreaker-requires/parcels")
+	if err := hook(t, "stormbreaker.run.open")(sc); err != nil {
+		t.Fatal(err)
+	}
+	r, _ := Current(sc)
+	if err := r.DeclareObserved(sc.Context(), "parcels", "/parcels", []string{"the-last-thing-it-did"}); err != nil {
+		t.Fatal(err)
+	}
+	sc.SetStatus("passed")
+	if err := sc.Close(); err != nil {
+		t.Error(err)
+	}
 }
