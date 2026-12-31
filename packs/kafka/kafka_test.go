@@ -219,7 +219,7 @@ func TestASchemaIsRegisteredOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	enc := &encoder{b: &binding{topic: "depot-scans"}, ser: ser, fixtures: "testdata/root", schemas: map[string]string{}}
+	enc := newEncoder(context.Background(), &binding{topic: "depot-scans"}, ser, "testdata/root")
 	n := 0
 	for chunk, err := range streams.Chunks(context.Background(), stream, 1, 16, func(rec *streams.Record) (*kgo.Record, error) {
 		return enc.record(context.Background(), rec)

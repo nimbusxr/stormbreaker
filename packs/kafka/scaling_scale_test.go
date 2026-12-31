@@ -140,7 +140,7 @@ func TestKafkaScaling(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		enc := &encoder{b: &binding{topic: topic}, ser: ser, fixtures: "testdata/root", schemas: map[string]string{}}
+		enc := newEncoder(context.Background(), &binding{topic: topic}, ser, "testdata/root")
 		res, runErr := drive(context.Background(), opts, stream, enc, float64(rate), &settings{}, &arrival.Live{})
 		o := outcome{rate: float64(rate), want: count}
 		if res != nil {

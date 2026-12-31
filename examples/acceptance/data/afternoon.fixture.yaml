@@ -1,0 +1,5 @@
+factory: collection-booked
+data:
+  depot: DE-HAM-2
+  slot: AFTERNOON
+  weightGrams: 650

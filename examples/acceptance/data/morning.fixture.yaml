@@ -1,0 +1,5 @@
+factory: collection-booked
+data:
+  depot: DE-BER-1
+  slot: MORNING
+  weightGrams: 2400

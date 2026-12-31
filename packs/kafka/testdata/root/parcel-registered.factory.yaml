@@ -1,4 +1,5 @@
-# A JSON event with a JSON Schema: it publishes as JSON, whatever schema it declares.
+# A JSON event with a JSON Schema: it publishes as JSON text, or as JSON Schema when the producer has
+# KafkaJsonSchemaSerializer.
 factory:
   family: json
   schema: parcel-registered.schema.json

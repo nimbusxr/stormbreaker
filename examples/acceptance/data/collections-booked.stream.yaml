@@ -1,0 +1,7 @@
+# Collections booked, in Protobuf: mornings, mostly.
+count: 500
+mix:
+  - fixture: collection-booked#morning
+    weight: 3
+  - fixture: collection-booked#afternoon
+    weight: 1

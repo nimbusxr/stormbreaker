@@ -1,0 +1,4 @@
+factory: delivery-notice
+data:
+  channel: EMAIL
+  minutesAway: 60

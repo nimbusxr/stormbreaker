@@ -1,0 +1,4 @@
+factory: delivery-notice
+data:
+  channel: SMS
+  minutesAway: 15

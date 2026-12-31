@@ -1,0 +1,8 @@
+# A notice that a parcel is near, a JSON event with a JSON Schema: through a producer with
+# KafkaJsonSchemaSerializer, its records publish with the schema, in the Confluent wire format.
+factory:
+  family: json
+  schema: delivery-notice.schema.json
+identity:
+  - path: noticeId
+    format: uuid-name-based
