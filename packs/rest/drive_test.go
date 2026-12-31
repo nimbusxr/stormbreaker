@@ -66,7 +66,10 @@ func TestEveryRequestIsSentOnce(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	res, statuses, err := drive(context.Background(), loaded(t, nil), 5000, posts(1000, srv.URL), nil)
+	// Few enough connections that Windows, whose servers refuse those past a short queue, takes them all
+	// when they are opened at once.
+	st := loaded(t, map[string]string{"stormbreaker-rest": `{"maxConnections": 64}`})
+	res, statuses, err := drive(context.Background(), st, 5000, posts(1000, srv.URL), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +82,7 @@ func TestEveryRequestIsSentOnce(t *testing.T) {
 		}
 	}
 	if res.Sent != 1000 || res.Failed != 250 || !maps.Equal(statuses, map[string]int64{"200": 750, "409": 250}) {
-		t.Errorf("sent %d, failed %d, %v", res.Sent, res.Failed, statuses)
+		t.Errorf("sent %d, failed %d, %v; the first failure: %s", res.Sent, res.Failed, statuses, res.FirstError)
 	}
 }
 
