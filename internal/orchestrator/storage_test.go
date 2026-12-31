@@ -41,13 +41,7 @@ func TestBelowTheReserveGrowthIsRefusedAndCleanupGoesOn(t *testing.T) {
 
 func TestPruningDropsIdentitiesFirstAndRunsLater(t *testing.T) {
 	e := newEnv(t)
-	e.register("delivery", "parcels/east")
-	run := e.open("delivery")
-	e.footprint(run.ID, "suite/suite", expected("parcels", "/parcels", "p-1", "p-2", "p-3"))
-	for _, ev := range []string{protocol.EventTrafficComplete, protocol.EventSettled, protocol.EventCleanupReady} {
-		e.publish(run.ID, ev)
-	}
-	e.status(run.ID, "parcels/east", protocol.StatusCompleted)
+	run := closeWithoutTracking(e) // something is left behind, so its identities are kept
 
 	// Past the footprint retention: the identities go, the journal's counts stay.
 	e.clock.advance(e.o.cfg.FootprintRetention + time.Minute)

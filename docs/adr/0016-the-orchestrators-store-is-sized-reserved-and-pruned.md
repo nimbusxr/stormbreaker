@@ -1,6 +1,6 @@
 # 0016: The orchestrator's store is sized, reserved and pruned
 
-- Status: Accepted
+- Status: Accepted, amended by [0030](0030-a-run-keeps-its-identities-only-while-something-needs-them.md): a run that left nothing behind drops its identities as it closes
 - Date: 2026-11-01
 
 ## Context

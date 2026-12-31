@@ -43,7 +43,7 @@ Every flag has an environment variable:
 | `--retention` | `STORMBREAKER_RETENTION` | `336h` | how long closed runs are kept |
 | `--cleanup-hold` | `STORMBREAKER_CLEANUP_HOLD` | `15m` | how long a run in cleanup keeps holding its group's dispatchers before other runs may open beside it |
 | `--cleanup-deadline` | `STORMBREAKER_CLEANUP_DEADLINE` | `24h` | how long a run may stay in cleanup before it closes unfinished, naming the instances that never completed |
-| `--footprint-retention` | `STORMBREAKER_FOOTPRINT_RETENTION` | `72h` | how long a closed run keeps its identities; its journal stays for `--retention` |
+| `--footprint-retention` | `STORMBREAKER_FOOTPRINT_RETENTION` | `72h` | how long a run that left something behind keeps its identities, unless a dispatcher that comes back cleans up first. A run that left nothing drops them as it closes; every journal stays for `--retention` |
 | `--disk-reserve` | `STORMBREAKER_DISK_RESERVE` | `1GiB` | the room it keeps on its volume: below it, no new runs or declarations (`0` keeps none). With `--store-limit`, a tenth of the limit if that is less |
 | `--store-limit` | `STORMBREAKER_STORE_LIMIT` | none | the most its database may take, where its volume does not say: a pod's own disk |
 | `--record-key` | `STORMBREAKER_RECORD_KEY` | none | a secret of at least 32 characters that seals the runs' records, so runs survive the loss of the database ([below](#on-storage-that-can-be-lost)) |
@@ -82,7 +82,23 @@ What grows is the footprint: about 40 bytes for each claim ([ADR 0016](https://g
 | 60 million parcels | 180 million | 7.2 GB |
 | 1 billion parcels | 3 billion | 119 GB |
 
-The volume holds the identities of every run closed within `--footprint-retention` (72 hours), and journals, which are small, for `--retention` (14 days). Add `--disk-reserve` and room to grow.
+How long it keeps them depends on how the run closed:
+
+| When a run closes | Its identities | The run and its journal |
+|---|---|---|
+| everything was cleaned up, or expires by itself (`clean-by`) | dropped at once | kept for 14 days (`--retention`) |
+| something was left behind | kept for 72 hours (`--footprint-retention`), or until a dispatcher that comes back has cleaned up | kept for 14 days |
+
+So size it for the runs that are **open at the same time**, however often they run. What stays of a smoke run is 4 to 8 KB. With one team deriving:
+
+| Open at once, in all | Volume or disk, at least | `--store-limit` |
+|---|---|---|
+| 10 million parcels | 2 GiB | `1800MiB` |
+| 60 million parcels | 10 GiB | `9GiB` |
+
+Each further team that derives a record for every parcel adds about two thirds more. The sizes include the write-ahead log, which reaches half a gigabyte at full load, and the reserve, which is a tenth of the limit; without a limit it is 1 GiB, so a small volume wants one too.
+
+A run that left something behind holds its room for up to 72 hours, and a large one can keep the next out until then. Leave room for both, or shorten `--footprint-retention`.
 
 **Below the reserve, it takes no new runs and no declarations**, and answers `507`. Removals, statuses and closing always go through, so cleanup is never what a full disk stops. Alert before it gets there: on `stormbreaker_volume_free_bytes` against `stormbreaker_volume_reserve_bytes`.
 
@@ -123,7 +139,7 @@ Know this before you rely on it:
 
 - **Set the key once every dispatcher is upgraded.** With a record key, the orchestrator refuses a dispatcher too old to keep records.
 - **Keep the key.** Records sealed with another do not open. Change it when no run is open.
-- **Set `--store-limit` below the disk's limit.** A pod's disk looks as large as its node's, and the node evicts a pod that takes more than its share.
+- **Set `--store-limit` below the disk's limit** ([how much](#size-its-volume)). A pod's disk looks as large as its node's, and the node evicts a pod that takes more than its share. With a record key and no limit, the orchestrator warns in its log as it starts.
 - **Streams that call your own Go functions** take one step of yours if their suite is gone too ([below](#a-stream-that-calls-your-own-go-functions)).
 
 A record key does no harm on a volume, where it covers the volume's loss and a restored backup. See [ADR 0029](https://github.com/nimbusxr/stormbreaker/blob/main/docs/adr/0029-runs-outlive-the-orchestrators-storage.md).

@@ -193,9 +193,9 @@ func (o *Orchestrator) record(ctx context.Context, tx *sql.Tx, r result) error {
 		// An instance that keeps reporting is reading the run some other way (the event feed), so
 		// failed notifications alone do not make it unreachable: only with its silence too.
 		quietSince := millis(o.now().Add(-o.cfg.StaleAfter))
-		res, err := tx.ExecContext(ctx, `update run_dispatchers set state = ?, detail = ? where run_id = ? and name = ? and instance = ? and state not in (?, ?)
+		res, err := tx.ExecContext(ctx, `update run_dispatchers set state = ?, detail = ?, gone_at = ? where run_id = ? and name = ? and instance = ? and state not in (?, ?)
 			and (last_report_at is null or last_report_at < ?)`,
-			protocol.InstanceUnreachable, "notifications stopped reaching it", r.event.RunID, r.dispatcher, r.inst, protocol.InstanceCompleted, protocol.InstanceUnreachable, quietSince)
+			protocol.InstanceUnreachable, "notifications stopped reaching it", millis(o.now()), r.event.RunID, r.dispatcher, r.inst, protocol.InstanceCompleted, protocol.InstanceUnreachable, quietSince)
 		if err != nil {
 			return err
 		}

@@ -56,7 +56,7 @@ When the team downstream wants in:
 - **A group per flow**, joined by the dispatchers of the applications in it.
 - **One orchestrator per environment, owned by the platform team**, who back it up and upgrade it before the dispatchers ([operating it](/explanations/organization/#operating-it)).
 - **A dispatcher's name is its application's, held by one team.** While its instances are live, another team registering it is refused (`409`).
-- **Read every run that did not pass.** Its journal names each instance that did not complete. Within 72 hours of closing (`--footprint-retention`), the run's claims are at `GET /runs/{id}/footprint/claims` for a small run, or a page at a time at `GET /runs/{id}/footprint`; after that, `stormbreaker streams ids` regenerates the suite's identities.
+- **Read every run that did not pass.** Its journal names each instance that did not complete. If one comes back within 72 hours (`--footprint-retention`), it cleans up what it left by itself. Until it has, the run's claims are at `GET /runs/{id}/footprint/claims` for a small run, or a page at a time at `GET /runs/{id}/footprint`; after that, `stormbreaker streams ids` regenerates the suite's identities.
 
 ## A team joining: the checklist
 

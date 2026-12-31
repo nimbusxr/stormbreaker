@@ -47,7 +47,7 @@ Past these rates, most of an HTTP load's CPU goes to Go's HTTP client and the ne
 
 ## Sizing
 
-- **The orchestrator:** 2 vCPUs, 2 GiB and an SSD volume serve the environment above. Size the volume for about 40 bytes for each claim, kept for 72 hours: a run of 60 million identities with one team deriving from them comes to about 7 GB ([size its volume](/guides/deploy-the-orchestrator/#size-its-volume)).
+- **The orchestrator:** 2 vCPUs, 2 GiB and an SSD volume serve the environment above. Size the volume for the runs open at once, about 40 bytes for each claim: a run of 60 million identities with one team deriving from them comes to about 7 GB ([size its volume](/guides/deploy-the-orchestrator/#size-its-volume)).
 - **The readiness timeout:** your largest run's. Sixty million identities opened their gate in under 2.5 minutes on 2 CPUs; allow 5 to 10 minutes for each hundred million.
 - **Runners:** one vCPU for each 20,000 HTTP requests a second, or each 60,000 small Kafka events. That is half of what a core did above, or less, as a cloud vCPU is often half a core, and a slower one.
 

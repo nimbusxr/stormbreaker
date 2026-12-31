@@ -61,8 +61,10 @@ type Config struct {
 	// CleanupDeadline is how long a run may stay in cleanup. Past it, the run closes unfinished,
 	// naming the instances that never completed (ADR 0023).
 	CleanupDeadline time.Duration
-	// FootprintRetention is how long a closed run keeps its identities; its journal and its
-	// counts by place stay for Retention. It is at most Retention (ADR 0016).
+	// FootprintRetention is how long a run that closed with something left behind keeps its
+	// identities, unless an instance that comes back cleans up first. A run that left nothing drops
+	// them as it closes (ADR 0030). The journal and the counts by place stay for Retention, which it
+	// is at most (ADR 0016).
 	FootprintRetention time.Duration
 	// DiskReserve is the room, in bytes, the orchestrator keeps on its volume: below it, it takes
 	// no new runs and no declarations, so that a full disk never breaks a run halfway. Removals,
@@ -460,11 +462,14 @@ func (o *Orchestrator) Register(ctx context.Context, r protocol.Registration) (*
 		case !errors.Is(err, sql.ErrNoRows):
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `insert into dispatchers (name, instance, team, callback_url, secret, created_at, lease_expires_at)
-			values (?, ?, ?, ?, ?, ?, ?)
+		// One that was gone, or that has started again (its secret is another), is back since now: runs
+		// that closed without it may have something left for it to clean up (cleanUpLate).
+		_, err := tx.ExecContext(ctx, `insert into dispatchers (name, instance, team, callback_url, secret, created_at, lease_expires_at, live_since)
+			values (?, ?, ?, ?, ?, ?, ?, ?)
 			on conflict (name, instance) do update set team = excluded.team, callback_url = excluded.callback_url,
+				live_since = case when lease_expires_at <= excluded.live_since or secret != excluded.secret then excluded.live_since else live_since end,
 				secret = excluded.secret, lease_expires_at = excluded.lease_expires_at`,
-			r.Name, r.Instance, r.Team, r.CallbackURL, r.Secret, millis(now), millis(lease))
+			r.Name, r.Instance, r.Team, r.CallbackURL, r.Secret, millis(now), millis(lease), millis(now))
 		return err
 	})
 	if err != nil {
@@ -1245,7 +1250,9 @@ func (o *Orchestrator) maybeClose(ctx context.Context, q querier, runID string) 
 			unreachable = append(unreachable, d.name+"/"+d.instance)
 		}
 	}
-	res, err := q.ExecContext(ctx, `update runs set state = ?, closed_at = ? where id = ? and state = ?`, protocol.StateClosed, millis(o.now()), runID, protocol.StateCleanup)
+	// A run whose cleanup opened again for an instance that came back keeps the time it first closed:
+	// how long it is kept counts from that.
+	res, err := q.ExecContext(ctx, `update runs set state = ?, closed_at = coalesce(closed_at, ?) where id = ? and state = ?`, protocol.StateClosed, millis(o.now()), runID, protocol.StateCleanup)
 	if err != nil {
 		return err
 	}
@@ -1256,18 +1263,26 @@ func (o *Orchestrator) maybeClose(ctx context.Context, q querier, runID string) 
 	if err := o.sayLost(ctx, q, runID); err != nil {
 		return err
 	}
+	left, err := o.settleFootprint(ctx, q, runID, len(unreachable) > 0 || len(ds) == 0 && r.claims > 0)
+	if err != nil {
+		return err
+	}
 	claims := fmt.Sprintf("%d %s claimed", r.claims, plural(r.claims, "identity", "identities"))
 	switch {
 	case len(ds) == 0:
-		return o.logRun(ctx, q, runID, "orchestrator", "the run closes with no dispatcher on it: nobody cleaned up the "+claims)
+		return o.logRun(ctx, q, runID, "orchestrator", "the run closes with no dispatcher on it: nobody cleaned up the "+claims+o.keptFor(r.claims, ""))
 	case len(unreachable) > 0:
 		// An unreachable instance holds nothing up, so that a replica that scaled away does not
 		// keep a run open; but what it claimed is not answered for, and the journal says so.
-		return o.logRun(ctx, q, runID, "orchestrator", fmt.Sprintf("the run closes with %s unreachable: what %s claimed is not answered for (%s in all)",
-			strings.Join(unreachable, ", "), plural(int64(len(unreachable)), "it", "they"), claims))
+		return o.logRun(ctx, q, runID, "orchestrator", fmt.Sprintf("the run closes with %s unreachable: what %s claimed is not answered for (%s in all)%s",
+			strings.Join(unreachable, ", "), plural(int64(len(unreachable)), "it", "they"), claims, o.keptFor(r.claims, plural(int64(len(unreachable)), "it is", "they are")+" back and cleaned up")))
 	}
-	return o.logRun(ctx, q, runID, "orchestrator", fmt.Sprintf("the run closes: every instance completed and the footprint stopped growing, with %d %s answered for",
-		r.claims, plural(r.claims, "identity", "identities")))
+	dropped := ""
+	if !left && r.claims > 0 {
+		dropped = "; nothing is left behind, so the run drops them"
+	}
+	return o.logRun(ctx, q, runID, "orchestrator", fmt.Sprintf("the run closes: every instance completed and the footprint stopped growing, with %d %s answered for%s",
+		r.claims, plural(r.claims, "identity", "identities"), dropped))
 }
 
 // closable says whether a run in cleanup may close: every instance on it completed, on the
