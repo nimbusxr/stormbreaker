@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.2](https://github.com/nimbusxr/stormbreaker/compare/v0.1.1...v0.1.2) (2026-12-31)
+
+
+### Features
+
+* build and send a load on every core, and declare any identity a run creates ([#7](https://github.com/nimbusxr/stormbreaker/issues/7)) ([687a046](https://github.com/nimbusxr/stormbreaker/commit/687a0467791af09de6edd8827c62f01892e1316d))
+* **orchestrator:** runs survive losing the orchestrator's storage ([#10](https://github.com/nimbusxr/stormbreaker/issues/10)) ([ead0740](https://github.com/nimbusxr/stormbreaker/commit/ead07409d89e232bc953ba2ca99e576acbc9822b))
+
 ## [0.1.1](https://github.com/nimbusxr/stormbreaker/compare/v0.1.0...v0.1.1) (2026-11-03)
 
 
