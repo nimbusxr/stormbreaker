@@ -131,12 +131,16 @@ A vendor that only reports percentiles, and not buckets, cannot be merged honest
 
 ## Use it
 
-List it in the suite's `axx-packs.yaml` by module path, after stormbreaker-core ([its packs](/guides/install/#the-packs)):
+List it in the suite's `axx-packs.yaml`, after stormbreaker-core ([its packs](/guides/install/#the-packs)):
+
+<!-- x-release-please-start-version -->
 
 ```yaml title="axx-packs.yaml"
 packs:
-  - github.com/nimbusxr/stormbreaker/packs/core@v0.1.0
-  - github.com/your-org/grpc-load@v1.0.0
+  - github.com/nimbusxr/stormbreaker/packs/core@v0.1.1
+  - ../grpc-load   # its directory, or its module and version once it is published
 ```
+
+<!-- x-release-please-end -->
 
 A pack depends on axx's public packages and on these of stormbreaker's, and on nothing internal to either. Its step text is its public API, as stormbreaker's is: add steps, and do not change the ones people use.

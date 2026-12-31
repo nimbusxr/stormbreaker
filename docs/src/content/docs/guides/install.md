@@ -13,15 +13,19 @@ Stormbreaker comes in three parts:
 
 List them in your suite's `axx-packs.yaml` by module; axx builds itself with them on its first run:
 
+<!-- x-release-please-start-version -->
+
 ```yaml title="axx-packs.yaml"
 packs:
   - rest
   - kafka
-  - github.com/nimbusxr/stormbreaker/packs/core@v0.1.0
-  - github.com/nimbusxr/stormbreaker/packs/rest@v0.1.0
-  - github.com/nimbusxr/stormbreaker/packs/kafka@v0.1.0
-  - github.com/nimbusxr/stormbreaker/packs/prometheus@v0.1.0
+  - github.com/nimbusxr/stormbreaker/packs/core@v0.1.1
+  - github.com/nimbusxr/stormbreaker/packs/rest@v0.1.1
+  - github.com/nimbusxr/stormbreaker/packs/kafka@v0.1.1
+  - github.com/nimbusxr/stormbreaker/packs/prometheus@v0.1.1
 ```
+
+<!-- x-release-please-end -->
 
 `stormbreaker-core` is always needed: it ties scenarios to runs. List the packs each of the others builds on too: axx's `rest` for stormbreaker-rest, and axx's `kafka` for stormbreaker-kafka.
 

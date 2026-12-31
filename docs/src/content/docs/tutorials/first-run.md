@@ -15,12 +15,16 @@ This tutorial takes a service of yours from no load test at all to a load run th
 
 In your acceptance suite's `axx-packs.yaml` ([every pack](/guides/install/#the-packs)):
 
+<!-- x-release-please-start-version -->
+
 ```yaml title="axx-packs.yaml"
 packs:
   - rest
-  - github.com/nimbusxr/stormbreaker/packs/core@v0.1.0
-  - github.com/nimbusxr/stormbreaker/packs/rest@v0.1.0
+  - github.com/nimbusxr/stormbreaker/packs/core@v0.1.1
+  - github.com/nimbusxr/stormbreaker/packs/rest@v0.1.1
 ```
+
+<!-- x-release-please-end -->
 
 And tell stormbreaker-core where the orchestrator is, in `axx.yaml`:
 
