@@ -258,6 +258,14 @@ func (o *Orchestrator) closeUnfinished(ctx context.Context) error {
 					open = append(open, d.name+"/"+d.instance)
 				}
 			}
+			r, err := o.runRow(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+			missing, err := o.missingStreams(ctx, tx, r)
+			if err != nil {
+				return err
+			}
 			o.recordsHeld.drop(id)
 			res, err := tx.ExecContext(ctx, `update runs set state = ?, closed_at = ?, unfinished = 1, released = 1, restoring = 0 where id = ? and state = ?`,
 				protocol.StateClosed, millis(o.now()), id, protocol.StateCleanup)
@@ -267,8 +275,17 @@ func (o *Orchestrator) closeUnfinished(ctx context.Context) error {
 			if n, _ := res.RowsAffected(); n == 0 {
 				return nil
 			}
-			return o.logRun(ctx, tx, id, "orchestrator", fmt.Sprintf("cleanup has run %s, the cleanup deadline: the run closes unfinished. Not completed: %s; "+
-				"what they claimed is not answered for, and stays in the footprint for %s", o.cfg.CleanupDeadline, strings.Join(open, ", "), o.cfg.FootprintRetention))
+			text := fmt.Sprintf("cleanup has run %s, the cleanup deadline: the run closes unfinished", o.cfg.CleanupDeadline)
+			if len(open) > 0 {
+				text += fmt.Sprintf(". Not completed: %s; what they claimed is not answered for, and stays in the footprint for %s", strings.Join(open, ", "), o.cfg.FootprintRetention)
+			}
+			if len(missing) > 0 {
+				text += ". Never declared again: " + describeMissing(missing)
+			}
+			if err := o.logRun(ctx, tx, id, "orchestrator", text); err != nil {
+				return err
+			}
+			return o.sayLost(ctx, tx, id)
 		})
 		if err != nil {
 			return err

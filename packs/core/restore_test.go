@@ -25,7 +25,7 @@ import (
 // recordKey turns run records on.
 func recordKey(c *orchestrator.Config) {
 	c.RecordKey = strings.Repeat("a key of the lab's own ", 3)
-	c.Lease = 3 * time.Second
+	c.Lease = 6 * time.Second // a slow machine takes seconds to renew one, with all of these at once
 }
 
 // The points of a run its orchestrator can lose its store at, in order.

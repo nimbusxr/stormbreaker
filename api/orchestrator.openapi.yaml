@@ -406,11 +406,12 @@ paths:
       operationId: setStreamSource
       summary: Give what a stream is generated from, for the run's record.
       description: |
-        Sent once the suite has declared all the stream's identities at a place, in reports that name
-        the stream. The orchestrator generates the first of those reports itself and compares: a
-        stream it can generate goes into the run's record as its source, and the orchestrator
-        declares its identities again should it lose them. For one it cannot, the record holds the
-        identities while they are few; past that, only the suite can declare them again (ADR 0029).
+        Sent before the suite declares the stream's first identity at a place, and again once it has
+        declared them all, in reports that name the stream. The orchestrator generates the first of
+        those reports itself and compares: a stream it can generate goes into the run's record as its
+        source, and the orchestrator declares its identities again should it lose them. For one it
+        cannot, the record holds the identities while they are few; past that, only the suite, or the
+        project it is from, can declare them again (ADR 0029).
       requestBody:
         required: true
         content:
@@ -884,6 +885,29 @@ components:
         locator: {type: string, minLength: 1}
         identities: {type: integer, format: int64, minimum: 0, description: "How many the suite declared there; 0 before it declares the first, so that the run's record covers them from then on."}
         batch: {type: integer, minimum: 0, description: "How many identities each report of the stream carries, but for its last."}
+        first: {type: string, description: "The SHA-256, in hex, of the stream's first report, one identity a line. Whoever generates the stream again compares it with theirs."}
+
+    MissingStream:
+      type: object
+      description: |
+        A stream of a restored run whose identities did not all come back, and that only the project it
+        is from can generate again: its fixtures call functions the orchestrator does not have. The
+        project declares it as the run's suite did, in reports that name it, and then gives its source;
+        `axx stormbreaker restore` does that.
+      required: [stream, seed, store, locator, identities, batch, digest]
+      properties:
+        stream: {type: string}
+        seed: {type: string}
+        store: {type: string}
+        locator: {type: string}
+        identities: {type: integer, format: int64, description: "How many there are, or 0 where the orchestrator was lost before the suite had declared them all."}
+        batch: {type: integer, description: How many identities each of the suite's reports carried.}
+        digest:
+          type: string
+          description: >-
+            The SHA-256, in hex, of the JSON object `{"definition":...,"files":{...}}` of the stream's
+            source, its keys in order and its lines ending in a line feed.
+        first: {type: string, description: "The source's `first`."}
 
     StreamKept:
       type: object
@@ -946,6 +970,12 @@ components:
           format: int64
           description: The footprint version the instance's last prepared or completed round began from.
         record: {type: integer, format: int64, description: "The latest of the run's records the instance has said it holds."}
+        awaited:
+          type: boolean
+          description: >-
+            The run was put together again, and has not had this instance's prepare rounds since: what
+            it declared went with the orchestrator's storage. The run does not close before it is back,
+            or its cleanup reaches the cleanup deadline.
 
     RunList:
       type: object
@@ -1045,6 +1075,13 @@ components:
           description: >-
             The run has been through that: its prepare rounds may run while its traffic flows, or
             after it.
+        missing:
+          type: array
+          items: {$ref: "#/components/schemas/MissingStream"}
+          description: >-
+            The streams a restored run stays open for, until its cleanup reaches the cleanup deadline.
+            What did come back is cleaned up meanwhile. Once such a stream is declared again, every
+            instance runs its prepare rounds again.
 
     PublishEvent:
       type: object

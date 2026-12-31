@@ -422,3 +422,297 @@ func TestAStreamThatCannotBeGeneratedIsInTheRecordByValue(t *testing.T) {
 		t.Errorf("after all of them, %v came back", got)
 	}
 }
+
+// projectSource is a stream of n parcels whose fixtures call a function of the project's own, which
+// the orchestrator does not have, and the identities the project generates: long ones, so that a
+// record does not hold many.
+func projectSource(n int) (protocol.StreamSource, []string) {
+	src := source(n)
+	src.Files["parcel.prototype.yaml"] = "data:\n  country: DE\n  label: ${ourOwnFunction(country)}\n"
+	ids := make([]string, n)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("parcel-%064x", uint64(i+1)*0x9E3779B97F4A7C15)
+	}
+	src.Batch, src.First = 10_000, protocol.FirstOf(ids[:min(n, 10_000)])
+	return src, ids
+}
+
+// say declares a stream's identities as its suite does, and then its source.
+func (e *env) say(runID, name string, src protocol.StreamSource, ids []string) {
+	e.t.Helper()
+	for batch := range slices.Chunk(ids, src.Batch) {
+		e.expect(http.StatusOK, http.MethodPost, "/runs/"+runID+"/footprint/suite?instance=suite", protocol.FootprintReport{Stream: name, Entries: []protocol.FootprintEntry{expected(src.Store, src.Locator, batch...)}})
+	}
+	if kept := decode[protocol.StreamKept](e.t, e.expect(http.StatusOK, http.MethodPut, "/runs/"+runID+"/streams/"+name+"/source", src)); kept.Regenerates {
+		e.t.Fatal("the orchestrator says it can generate a stream that calls the project's own function")
+	}
+}
+
+func (e *env) journal(runID string) string {
+	e.t.Helper()
+	return e.expect(http.StatusOK, http.MethodGet, "/runs/"+runID+"/journal", nil).Body.String()
+}
+
+// round is one round of every named instance that settles, and a pass of putting the run together.
+func (e *env) round(runID, state string, instances ...string) {
+	e.t.Helper()
+	e.settle(runID, state, instances...)
+	e.restore()
+	e.housekeeping()
+}
+
+func TestARunStaysOpenForAStreamOnlyItsProjectCanGenerate(t *testing.T) {
+	for _, at := range []string{"declared", "declaring"} {
+		t.Run(at, func(t *testing.T) {
+			was := newEnv(t, withRecords)
+			was.join("delivery", "parcels/east")
+			run := was.open("delivery", "parcels")
+			src, ids := projectSource(60_000)
+			was.expect(http.StatusNoContent, http.MethodPost, "/runs/"+run.ID+"/streams", protocol.StreamRef{Name: "morning", Seed: run.ID})
+			if at == "declaring" { // the suite went away before it could say how many there are
+				src.Identities = 0
+			}
+			was.say(run.ID, "morning", src, ids)
+			rec := was.record(run.ID)
+
+			now := newEnv(t, withRecords)
+			now.join("delivery", "parcels/east")
+			back := now.giveBack(rec)
+			if len(back.Missing) != 1 {
+				t.Fatalf("the run came back with %+v missing, want its one stream", back.Missing)
+			}
+			if m := back.Missing[0]; m.Stream != "morning" || m.Seed != run.ID || m.Store != "parcels" || m.Locator != "/parcels" || m.Batch != src.Batch ||
+				m.Identities != src.Identities || m.Digest != src.Digest() || m.First != src.First {
+				t.Errorf("missing %+v", m)
+			}
+			// What did come back is cleaned up without waiting for the rest.
+			now.publish(run.ID, protocol.EventAbandoned)
+			now.restore()
+			now.round(run.ID, protocol.StatusPrepared, "parcels/east")
+			if r := now.run(run.ID); r.Restoring || r.State != protocol.StateCleanup {
+				t.Fatalf("the cleanup of what came back does not go on: %+v", r)
+			}
+			now.round(run.ID, protocol.StatusCompleted, "parcels/east")
+			if r := now.run(run.ID); r.State != protocol.StateCleanup || len(r.Missing) != 1 {
+				t.Fatalf("the run did not stay open for the stream: %s, %+v", r.State, r.Missing)
+			}
+			if j := now.journal(run.ID); !strings.Contains(j, "axx stormbreaker restore "+run.ID) {
+				t.Errorf("the journal does not say how to get the stream back:\n%s", j)
+			}
+
+			// Its project declares it: every instance goes over the run again, and only then does it close.
+			src.Identities = int64(len(ids))
+			now.say(run.ID, "morning", src, ids)
+			if r := now.run(run.ID); len(r.Missing) != 0 || !r.Restoring {
+				t.Fatalf("the stream is back, and the run is %+v", r)
+			}
+			if got := now.identities(run.ID, "parcels"); len(got) != len(ids) {
+				t.Errorf("%d identities are back", len(got))
+			}
+			now.round(run.ID, protocol.StatusPrepared, "parcels/east")
+			now.round(run.ID, protocol.StatusCompleted, "parcels/east")
+			if r := now.run(run.ID); r.State != protocol.StateClosed || r.Unfinished || r.Claims != int64(len(ids)) {
+				t.Errorf("the run ended %s with %d claims, unfinished %t:\n%s", r.State, r.Claims, r.Unfinished, now.journal(run.ID))
+			}
+		})
+	}
+}
+
+func TestAStreamItsProjectNeverGeneratesLeavesTheRunUnfinished(t *testing.T) {
+	was := newEnv(t, withRecords)
+	was.join("delivery", "parcels/east")
+	run := was.open("delivery", "parcels")
+	src, ids := projectSource(60_000)
+	was.say(run.ID, "morning", src, ids)
+	now := newEnv(t, withRecords)
+	now.join("delivery", "parcels/east")
+	now.giveBack(was.record(run.ID))
+	now.publish(run.ID, protocol.EventAbandoned)
+	now.restore()
+	now.round(run.ID, protocol.StatusPrepared, "parcels/east")
+	now.round(run.ID, protocol.StatusCompleted, "parcels/east")
+	now.clock.advance(20 * time.Minute)
+	now.housekeeping()
+	if r := now.run(run.ID); r.State != protocol.StateCleanup || r.Holds {
+		t.Errorf("past the cleanup hold the run is %s, and holds its group: %t", r.State, r.Holds)
+	}
+	now.clock.advance(24 * time.Hour)
+	now.housekeeping()
+	if r := now.run(run.ID); r.State != protocol.StateClosed || !r.Unfinished || len(r.Missing) != 0 {
+		t.Errorf("past the cleanup deadline the run is %+v", r)
+	}
+	if j := now.journal(run.ID); !strings.Contains(j, "Never declared again: the morning stream") || strings.Contains(j, "Not completed:") {
+		t.Errorf("the journal does not say what was never declared again, or names an instance that completed:\n%s", j)
+	}
+}
+
+// A small stream's identities are in the record, whoever can generate it: nothing of it is missing.
+func TestASmallStreamOfTheProjectsOwnComesBackWithTheRecord(t *testing.T) {
+	was := newEnv(t, withRecords)
+	was.join("delivery", "parcels/east")
+	run := was.open("delivery", "parcels")
+	src, ids := projectSource(300)
+	was.say(run.ID, "morning", src, ids)
+	now := newEnv(t, withRecords)
+	now.join("delivery", "parcels/east")
+	if back := now.giveBack(was.record(run.ID)); len(back.Missing) != 0 {
+		t.Errorf("missing %+v", back.Missing)
+	}
+	now.publish(run.ID, protocol.EventAbandoned)
+	now.restore()
+	if got := now.identities(run.ID, "parcels"); len(got) != 300 {
+		t.Errorf("%d of 300 came back", len(got))
+	}
+	now.round(run.ID, protocol.StatusPrepared, "parcels/east")
+	now.round(run.ID, protocol.StatusCompleted, "parcels/east")
+	if r := now.run(run.ID); r.State != protocol.StateClosed || r.Unfinished {
+		t.Errorf("the run ended as %+v", r)
+	}
+}
+
+func TestARunPutTogetherAgainStaysOpenForADispatcherThatIsAway(t *testing.T) {
+	was := newEnv(t, withRecords)
+	was.join("delivery", "parcels/east", "tracking/shared")
+	run := was.open("delivery", "parcels")
+	was.footprint(run.ID, "suite/suite", expected("parcels", "/parcels", "p-1"))
+	rec := was.record(run.ID)
+
+	now := newEnv(t, withRecords)
+	now.join("delivery", "parcels/east")
+	now.giveBack(rec)
+	now.publish(run.ID, protocol.EventAbandoned)
+	now.restore()
+	pass := func(d time.Duration) { // parcels/east lives on
+		for range int(d / (10 * time.Second)) {
+			now.clock.advance(10 * time.Second)
+			now.join("delivery", "parcels/east")
+			now.housekeeping()
+			now.restore()
+		}
+	}
+	now.settle(run.ID, protocol.StatusPrepared, "parcels/east")
+	pass(time.Minute)
+	if r := now.run(run.ID); !r.Restoring {
+		t.Fatal("the run did not give the one that is away its time to come back")
+	}
+	pass(2 * time.Minute)
+	if r := now.run(run.ID); r.Restoring {
+		t.Fatal("the others wait for the one that is away to clean up")
+	}
+	now.round(run.ID, protocol.StatusCompleted, "parcels/east")
+	pass(20 * time.Minute)
+	r := now.run(run.ID)
+	if r.State != protocol.StateCleanup || r.Holds {
+		t.Fatalf("the run is %s without the one that is away, and holds its group: %t", r.State, r.Holds)
+	}
+	for _, d := range r.Dispatchers {
+		if want := d.Name == "tracking"; d.Awaited != want {
+			t.Errorf("%s/%s is awaited: %t", d.Name, d.Instance, d.Awaited)
+		}
+	}
+	if j := now.journal(run.ID); !strings.Contains(j, "stays open for tracking/shared to come back") {
+		t.Errorf("the journal does not say what the run stays open for:\n%s", j)
+	}
+
+	// It is back, hours later: it declares what it had, and everyone goes over the run again.
+	pass(2 * time.Hour)
+	now.join("delivery", "tracking/shared")
+	now.restore()
+	if r := now.run(run.ID); !r.Restoring {
+		t.Fatalf("the one that was away is back, and the run is not restoring: %+v", r)
+	}
+	now.footprint(run.ID, "tracking/shared", expected("events", "events.scans", "s-1"))
+	now.round(run.ID, protocol.StatusPrepared, "tracking/shared")
+	if r := now.run(run.ID); !r.Restoring {
+		t.Fatal("the cleanup went on before every instance had seen what it declared")
+	}
+	now.round(run.ID, protocol.StatusPrepared, "parcels/east")
+	if r := now.run(run.ID); r.Restoring || r.State != protocol.StateCleanup {
+		t.Fatalf("every instance has settled, and the run is %+v", r)
+	}
+	now.round(run.ID, protocol.StatusCompleted, "parcels/east", "tracking/shared")
+	if r := now.run(run.ID); r.State != protocol.StateClosed || r.Unfinished {
+		t.Errorf("the run ended as %+v:\n%s", r, now.journal(run.ID))
+	}
+}
+
+func TestADispatcherThatNeverComesBackLeavesTheRunUnfinished(t *testing.T) {
+	was := newEnv(t, withRecords)
+	was.join("delivery", "parcels/east", "tracking/shared")
+	run := was.open("delivery", "parcels")
+	rec := was.record(run.ID)
+	now := newEnv(t, withRecords)
+	now.join("delivery", "parcels/east")
+	now.giveBack(rec)
+	now.publish(run.ID, protocol.EventAbandoned)
+	for range 25 * 6 {
+		now.clock.advance(10 * time.Minute)
+		now.join("delivery", "parcels/east")
+		now.housekeeping()
+		now.restore()
+		switch r := now.run(run.ID); {
+		case r.State == protocol.StateClosed:
+			if !r.Unfinished {
+				t.Error("the run closed without the dispatcher that was away, and does not say it is unfinished")
+			}
+			if j := now.journal(run.ID); !strings.Contains(j, "Not completed: tracking/shared") {
+				t.Errorf("the journal does not name it:\n%s", j)
+			}
+			if took := now.clock.now().Sub(run.OpenedAt); took < 23*time.Hour || took > 25*time.Hour {
+				t.Errorf("it closed after %s, and the cleanup deadline is 24h", took)
+			}
+			return
+		case r.Restoring:
+			now.settle(run.ID, protocol.StatusPrepared, "parcels/east")
+		default:
+			now.settle(run.ID, protocol.StatusCompleted, "parcels/east")
+		}
+	}
+	t.Error("the run never closed")
+}
+
+// A dispatcher that declares again what it had reported removed, as the prepare rounds of a run put
+// together again have it do, is on record as having it: whatever reports it had removed it in.
+func TestWhatIsDeclaredAgainAfterItWasRemovedIsThereAgain(t *testing.T) {
+	was := newEnv(t, withRecords)
+	was.join("delivery", "parcels/east", "tracking/shared")
+	run := was.open("delivery", "parcels")
+	now := newEnv(t, withRecords)
+	now.join("delivery", "parcels/east")
+	now.giveBack(was.record(run.ID))
+	now.publish(run.ID, protocol.EventAbandoned)
+	latest := func() map[string]string {
+		out := map[string]string{}
+		page := decode[protocol.FootprintPage](t, now.expect(http.StatusOK, http.MethodGet, "/runs/"+run.ID+"/footprint?dispatcher=parcels", nil))
+		for _, r := range page.Reports {
+			for _, id := range r.Identities {
+				out[id] = r.Resolution
+			}
+		}
+		return out
+	}
+	removed := func(ids ...string) protocol.FootprintEntry {
+		return protocol.FootprintEntry{Store: "parcels-db", Locator: "all", Identities: ids, Resolution: protocol.ResolutionRemovedVerified}
+	}
+	all := expected("parcels-db", "all", "a", "b", "c", "d")
+	for i, step := range []struct {
+		say  []protocol.FootprintEntry
+		want string
+	}{
+		{[]protocol.FootprintEntry{all}, protocol.ResolutionExpected},
+		{[]protocol.FootprintEntry{removed("a", "b"), removed("c", "d")}, protocol.ResolutionRemovedVerified},
+		{[]protocol.FootprintEntry{all}, protocol.ResolutionExpected},
+		{[]protocol.FootprintEntry{removed("a", "b"), removed("c", "d")}, protocol.ResolutionRemovedVerified},
+	} {
+		now.footprint(run.ID, "parcels/east", step.say...)
+		claims := now.run(run.ID).Claims
+		if res := decode[protocol.FootprintResult](t, now.expect(http.StatusOK, http.MethodPost, "/runs/"+run.ID+"/footprint/parcels?instance=east", protocol.FootprintReport{Entries: step.say})); res.Grew || now.run(run.ID).Claims != claims {
+			t.Errorf("step %d, said twice, is recorded twice", i)
+		}
+		for id, got := range latest() {
+			if got != step.want {
+				t.Errorf("step %d: %s is on record as %s, want %s", i, id, got, step.want)
+			}
+		}
+	}
+}

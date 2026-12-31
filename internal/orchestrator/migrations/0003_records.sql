@@ -12,6 +12,10 @@ alter table runs add column restoring_since integer;
 
 -- The latest of the run's records the instance holds.
 alter table run_dispatchers add column record_seq integer not null default 0;
+-- Whether the run, put together again from a record, stays open for the instance to come back: it has
+-- not run its prepare rounds since.
+alter table run_dispatchers add column awaited integer not null default 0;
+create index run_dispatchers_awaited on run_dispatchers (run_id) where awaited = 1;
 
 -- The stream the suite's identities came from: the record holds the stream instead of them.
 alter table footprint_entries add column stream text;
@@ -38,8 +42,24 @@ create table run_source_files (
   primary key (run_id, hash)
 );
 
--- Identities the suite declared that no record holds: only the suite can declare them again. A run
--- that closes without them closes unfinished.
+-- The streams the orchestrator cannot generate, as their fixtures call functions of the project's own.
+-- digest and first tell the project, generating one again, whether it generates the same. missing is
+-- whether its identities did not all come back: the run stays open for them.
+create table run_project_streams (
+  run_id     text not null,
+  stream     text not null,
+  store      text not null,
+  locator    text not null,
+  digest     text not null,
+  first      text not null,
+  identities integer not null,
+  batch      integer not null,
+  missing    integer not null default 0,
+  primary key (run_id, stream, store, locator)
+);
+
+-- Identities the suite declared that no record holds: only the suite, or its project, can declare them
+-- again. A run that closes without them closes unfinished.
 create table run_lost (
   run_id     text not null,
   store      text not null,

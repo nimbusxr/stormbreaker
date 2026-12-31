@@ -646,10 +646,11 @@ type runDispatcherRow struct {
 	lastReportAt                 sql.NullInt64
 	footprintVersion             int64
 	recordSeq                    int64
+	awaited                      bool
 }
 
 func (o *Orchestrator) runDispatchers(ctx context.Context, q querier, runID string) ([]runDispatcherRow, error) {
-	rows, err := q.QueryContext(ctx, `select name, instance, required, state, last_status, evidence, detail, last_report_at, footprint_version, record_seq
+	rows, err := q.QueryContext(ctx, `select name, instance, required, state, last_status, evidence, detail, last_report_at, footprint_version, record_seq, awaited
 		from run_dispatchers where run_id = ? order by name, instance`, runID)
 	if err != nil {
 		return nil, err
@@ -658,7 +659,7 @@ func (o *Orchestrator) runDispatchers(ctx context.Context, q querier, runID stri
 	var out []runDispatcherRow
 	for rows.Next() {
 		var d runDispatcherRow
-		if err := rows.Scan(&d.name, &d.instance, &d.required, &d.state, &d.lastStatus, &d.evidence, &d.detail, &d.lastReportAt, &d.footprintVersion, &d.recordSeq); err != nil {
+		if err := rows.Scan(&d.name, &d.instance, &d.required, &d.state, &d.lastStatus, &d.evidence, &d.detail, &d.lastReportAt, &d.footprintVersion, &d.recordSeq, &d.awaited); err != nil {
 			return nil, err
 		}
 		out = append(out, d)
@@ -788,10 +789,13 @@ func (o *Orchestrator) view(ctx context.Context, q querier, id string) (*protoco
 		run.Dispatchers = append(run.Dispatchers, protocol.RunDispatcher{
 			Name: d.name, Instance: d.instance, Required: d.required, State: d.state,
 			LastStatus: d.lastStatus.String, Evidence: d.evidence.String, Detail: d.detail.String, LastReportAt: nullMillis(d.lastReportAt),
-			FootprintVersion: d.footprintVersion, Record: d.recordSeq,
+			FootprintVersion: d.footprintVersion, Record: d.recordSeq, Awaited: d.awaited && r.state != protocol.StateClosed,
 		})
 	}
-	run.Streams, err = o.runStreams(ctx, q, id)
+	if run.Streams, err = o.runStreams(ctx, q, id); err != nil {
+		return nil, err
+	}
+	run.Missing, err = o.missingStreams(ctx, q, r)
 	return run, err
 }
 
@@ -1155,15 +1159,22 @@ func (o *Orchestrator) say(ctx context.Context, tx *sql.Tx, runID, name, instanc
 	d := digest(packed)
 	// The latest time this reporter said these identities here, if it ever has.
 	var saidAs, saidBy sql.NullString
-	err := tx.QueryRowContext(ctx, `select resolution, coalesce(clean_by, '') from footprint_entries
+	var saidIn int64
+	err := tx.QueryRowContext(ctx, `select id, resolution, coalesce(clean_by, '') from footprint_entries
 		where run_id = ? and dispatcher = ? and instance = ? and store = ? and locator = ? and digest = ?
-		order by id desc limit 1`, runID, name, instance, e.Store, e.Locator, d).Scan(&saidAs, &saidBy)
+		order by id desc limit 1`, runID, name, instance, e.Store, e.Locator, d).Scan(&saidIn, &saidAs, &saidBy)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return 0, err
 	}
 	said := saidNew
 	if saidAs.Valid {
+		turned := false
 		if saidAs.String == e.Resolution && saidBy.String == e.CleanBy {
+			if turned, err = o.turned(ctx, tx, runID, name, instance, e, saidIn); err != nil {
+				return 0, err
+			}
+		}
+		if saidAs.String == e.Resolution && saidBy.String == e.CleanBy && !turned {
 			// The very same statement again, as a round that finds nothing new makes it: there is
 			// nothing to record, unless it names a stream that a record's copy of it did not.
 			if stream != "" {
@@ -1185,6 +1196,21 @@ func (o *Orchestrator) say(ctx context.Context, tx *sql.Tx, runID, name, instanc
 	}
 	_, err = tx.ExecContext(ctx, `update runs set claims = claims + ? where id = ?`, len(e.Identities), runID)
 	return said, err
+}
+
+// turned says whether a reporter has since said the opposite, of a statement it made in the entry in:
+// that it removed something at that place it had declared, or declared something it had removed. The
+// reports it did so in need not hold the same identities as the statement does, so the statement is
+// recorded again. Only a run put together again in its cleanup goes back and forth: its instances
+// prepare after they have cleaned up (ADR 0029).
+func (o *Orchestrator) turned(ctx context.Context, q querier, runID, name, instance string, e protocol.FootprintEntry, in int64) (bool, error) {
+	var yes bool
+	err := q.QueryRowContext(ctx, `select case when exists (select 1 from runs where id = ? and restored = 1 and state = ?)
+		then exists (select 1 from footprint_entries indexed by footprint_said
+			where run_id = ? and dispatcher = ? and instance = ? and store = ? and locator = ? and id > ? and (resolution = ?) != ?)
+		else 0 end`, runID, protocol.StateCleanup, runID, name, instance, e.Store, e.Locator, in,
+		protocol.ResolutionExpected, e.Resolution == protocol.ResolutionExpected).Scan(&yes)
+	return yes, err
 }
 
 func describeEntry(e protocol.FootprintEntry) string {
@@ -1245,7 +1271,8 @@ func (o *Orchestrator) maybeClose(ctx context.Context, q querier, runID string) 
 }
 
 // closable says whether a run in cleanup may close: every instance on it completed, on the
-// footprint as it is, or is unreachable.
+// footprint as it is, or is unreachable. A run put together again stays open for what it came back
+// without: an instance's declarations, or a stream only its project can generate (ADR 0029).
 func (o *Orchestrator) closable(ctx context.Context, q querier, runID string) (*runRow, []runDispatcherRow, bool, error) {
 	r, err := o.runRow(ctx, q, runID)
 	if err != nil || r.state != protocol.StateCleanup || r.restoring != restoringNot {
@@ -1262,8 +1289,12 @@ func (o *Orchestrator) closable(ctx context.Context, q querier, runID string) (*
 		if d.state == protocol.InstanceCompleted && d.footprintVersion < r.footprintVersion {
 			return nil, nil, false, nil // it completed before something new was declared
 		}
+		if d.awaited {
+			return nil, nil, false, nil // what it declared was lost: the run is there for it to come back to
+		}
 	}
-	return r, ds, true, nil
+	missing, err := o.missingStreams(ctx, q, r)
+	return r, ds, err == nil && len(missing) == 0, err
 }
 
 func plural(n int64, one, many string) string {

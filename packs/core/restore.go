@@ -3,6 +3,7 @@ package sbcore
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -273,19 +274,34 @@ func (r *Run) declareStream(ctx context.Context, b *binding) (int, error) {
 			return n, fmt.Errorf("give the orchestrator the %s stream's source: %w", b.name, err)
 		}
 		if !kept.Regenerates {
-			r.sc.Log("stormbreaker: the orchestrator cannot generate stream %s itself (%s): should it lose its storage, this suite has to be there to declare it again", b.name, kept.Why)
+			r.sc.Log("stormbreaker: the orchestrator cannot generate stream %s itself (%s): should it lose its storage once this suite is gone, `axx stormbreaker restore %s` declares it again", b.name, kept.Why, r.id)
 		}
 		return n, nil
 	}
 }
 
-// sourceOf is what the stream at path is generated from.
-func (r *Run) sourceOf(path, store, locator string) (protocol.StreamSource, error) {
+// errEnough stops generating a stream once there is enough of it.
+var errEnough = errors.New("enough")
+
+// sourceOf is what the stream at path is generated from, and what its first report will be: whoever
+// has to generate it again compares it with that.
+func (r *Run) sourceOf(path string, s *streams.Stream, store, locator string) (protocol.StreamSource, error) {
+	src, err := sourceAt(path, r.settings.fixtures, store, locator)
+	if err != nil {
+		return src, err
+	}
+	if _, err := s.Identities(DeclareBatch, func(ids []string) error { src.First = protocol.FirstOf(ids); return errEnough }); err != nil && !errors.Is(err, errEnough) {
+		return src, err
+	}
+	return src, nil
+}
+
+func sourceAt(path, fixtures, store, locator string) (protocol.StreamSource, error) {
 	def, err := os.ReadFile(path)
 	if err != nil {
 		return protocol.StreamSource{}, err
 	}
-	files, err := streams.Sources(r.settings.fixtures)
+	files, err := streams.Sources(fixtures)
 	return protocol.StreamSource{Definition: string(def), Files: files, Store: store, Locator: locator, Batch: DeclareBatch}, err
 }
 

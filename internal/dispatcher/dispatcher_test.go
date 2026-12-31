@@ -104,6 +104,32 @@ func (l *lab) await(runID, what string, ok func(*protocol.Run) bool) *protocol.R
 	}
 }
 
+// waitJoined waits until the dispatchers have registered, and joined the group delivery.
+func (l *lab) waitJoined(names ...string) {
+	l.t.Helper()
+	l.waitRegistered(names...)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		groups, err := l.client.Groups(l.ctx)
+		if err != nil {
+			l.t.Fatal(err)
+		}
+		in := map[string]bool{}
+		for _, g := range groups {
+			for _, d := range g.Dispatchers {
+				in[d] = in[d] || g.Name == "delivery"
+			}
+		}
+		if !slices.ContainsFunc(names, func(n string) bool { name, _, _ := strings.Cut(n, "/"); return !in[name] }) {
+			return
+		}
+		if time.Now().After(deadline) {
+			l.t.Fatalf("the groups are %+v, and not all of %v have joined delivery", groups, names)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func (l *lab) waitRegistered(names ...string) {
 	l.t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -291,8 +317,7 @@ func TestABlockedDispatcherFailsTheRunAndOthersStillCleanUp(t *testing.T) {
 			return fmt.Errorf("%w: the admin API refuses our credentials", ErrBlocked)
 		},
 	})
-	l.waitRegistered("parcels/east", "tracking/shared")
-	time.Sleep(150 * time.Millisecond) // both have joined
+	l.waitJoined("parcels/east", "tracking/shared")
 
 	run, err := l.client.OpenRun(l.ctx, protocol.OpenRun{Initiator: "test", Group: "delivery", Requires: []string{"parcels", "tracking"}})
 	if err != nil {
@@ -467,8 +492,7 @@ func TestACleanupThatReportsWhereItWalksEnds(t *testing.T) {
 			return true, nil
 		},
 	})
-	l.waitRegistered("tracking/shared")
-	time.Sleep(150 * time.Millisecond)
+	l.waitJoined("tracking/shared")
 	run, err := l.client.OpenRun(l.ctx, protocol.OpenRun{Initiator: "test", Group: "delivery", Requires: []string{"tracking"}})
 	if err != nil {
 		t.Fatal(err)
@@ -501,8 +525,7 @@ func TestASettledRoundIsNotRunAgainUntilTheFootprintGrows(t *testing.T) {
 			return declare(protocol.FootprintEntry{Store: "db", Locator: "tracking", Identities: []string{"TRK-1"}})
 		},
 	})
-	l.waitRegistered("tracking/shared")
-	time.Sleep(150 * time.Millisecond)
+	l.waitJoined("tracking/shared")
 	run, err := l.client.OpenRun(l.ctx, protocol.OpenRun{Initiator: "test", Group: "delivery", Requires: []string{"tracking"}})
 	if err != nil {
 		t.Fatal(err)
@@ -553,8 +576,7 @@ func TestARoundIsNotRunAgainUntilWhereItReadGrows(t *testing.T) {
 		},
 	})
 	l.start("parcels", "east", []string{"delivery"}, Hooks{})
-	l.waitRegistered("tracking/shared", "parcels/east")
-	time.Sleep(150 * time.Millisecond)
+	l.waitJoined("tracking/shared", "parcels/east")
 	run, err := l.client.OpenRun(l.ctx, protocol.OpenRun{Initiator: "test", Group: "delivery", Requires: []string{"tracking", "parcels"}})
 	if err != nil {
 		t.Fatal(err)
@@ -626,8 +648,7 @@ func TestALongRoundSaysItIsWorking(t *testing.T) {
 			return nil
 		},
 	})
-	l.waitRegistered("tracking/shared")
-	time.Sleep(150 * time.Millisecond)
+	l.waitJoined("tracking/shared")
 	run, err := l.client.OpenRun(l.ctx, protocol.OpenRun{Initiator: "test", Group: "delivery", Requires: []string{"tracking"}})
 	if err != nil {
 		t.Fatal(err)

@@ -17,7 +17,9 @@ This file is for agents *contributing to stormbreaker*.
   - the notifications (signed webhooks) it fans out to dispatchers, plus the event feed as a backstop;
   - each run's journal;
   - with a record key, each run's **record** (ADR 0029): sealed, kept by the run's suite and dispatchers,
-    and handed back to an orchestrator that lost its storage (`records.go`, `restore.go`).
+    and handed back to an orchestrator that lost its storage (`records.go`, `restore.go`). Such a run stays
+    open for a dispatcher that is still away, and for a stream only its project can generate, which
+    stormbreaker-core's `axx stormbreaker restore` declares again (`packs/core/command.go`).
 
   Its HTTP contract is `api/orchestrator.openapi.yaml`, embedded and served at `/openapi.yaml`.
 - **dispatcher** (`internal/dispatcher`, `stormbreaker dispatcher serve`): one per team app per

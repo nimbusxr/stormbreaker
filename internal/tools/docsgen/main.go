@@ -117,6 +117,23 @@ func lastRelease(manifest string) (string, error) {
 	return "v" + versions["."], nil
 }
 
+// commands writes the commands under prefix that run something, each as its help has it.
+func commands(b *strings.Builder, prefix string, all []core.Command) {
+	for _, c := range all {
+		name := prefix + " " + c.Name
+		if c.Run != nil {
+			fmt.Fprintf(b, "### `%s`\n\n```sh\n%s\n```\n\n%s\n\n", name, strings.TrimSpace(name+" "+c.Args), c.Long)
+			for _, f := range c.Flags {
+				fmt.Fprintf(b, "- `--%s`: %s\n", f.Name, f.Usage)
+			}
+			if len(c.Flags) > 0 {
+				b.WriteString("\n")
+			}
+		}
+		commands(b, name, c.Commands)
+	}
+}
+
 func page(path, release string, m core.Manifest) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "---\nslug: %q\ntitle: %s\ndescription: %q\n---\n\n", "references/packs/"+m.Name, m.Name, firstSentence(m.Doc))
@@ -176,6 +193,10 @@ func page(path, release string, m core.Manifest) string {
 			fmt.Fprintf(&b, "- `%s` (%s)\n", h.ID, h.Phase)
 		}
 		b.WriteString("\n")
+	}
+	if len(m.Commands) > 0 {
+		b.WriteString("## Commands\n\nIn a project that lists the pack:\n\n")
+		commands(&b, "axx", m.Commands)
 	}
 	if len(m.Steps) > 0 {
 		b.WriteString("## Steps\n\n")

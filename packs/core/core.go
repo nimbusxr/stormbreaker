@@ -266,7 +266,7 @@ func (r *Run) Bind(ctx context.Context, name, store, locator string) (*streams.S
 	}
 	b := &binding{name: name, store: store, locator: locator, stream: s}
 	if r.held.issued() {
-		if b.source, err = r.sourceOf(path, store, locator); err != nil {
+		if b.source, err = r.sourceOf(path, s, store, locator); err != nil {
 			return nil, err
 		}
 	}
@@ -366,7 +366,8 @@ func (pack) Manifest() core.Manifest {
 			{ID: "stormbreaker.run.open", Phase: core.BeforeScenario, Order: -100, Run: open},
 			{ID: "stormbreaker.run.gate", Phase: core.BeforeStep, Run: beforeStep},
 		},
-		Steps: steps(),
+		Commands: commands(),
+		Steps:    steps(),
 	}
 }
 

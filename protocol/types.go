@@ -4,7 +4,11 @@
 package protocol
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -153,6 +157,9 @@ type RunDispatcher struct {
 	FootprintVersion int64 `json:"footprintVersion"`
 	// Record is the latest of the run's records the instance has said it holds.
 	Record int64 `json:"record,omitempty"`
+	// Awaited is whether the run, put together again from its record, stays open for this instance to
+	// come back: what it declared went with the orchestrator's storage.
+	Awaited bool `json:"awaited,omitempty"`
 }
 
 // Run is a run as the orchestrator holds it, without its footprint (read that a page at a time).
@@ -201,6 +208,8 @@ type Run struct {
 	// Restored is whether the run has been through that: its prepare rounds may run while its traffic
 	// flows, or after it.
 	Restored bool `json:"restored,omitempty"`
+	// Missing are the streams a restored run stays open for, that only its project can generate again.
+	Missing []MissingStream `json:"missing,omitempty"`
 	// Start is the start of the orchestrator that answered: StartHeader. The client sets it.
 	Start string `json:"-"`
 }
@@ -233,6 +242,47 @@ type StreamSource struct {
 	Identities int64 `json:"identities"`
 	// Batch is how many identities each report of the stream carries, but for its last.
 	Batch int `json:"batch,omitempty"`
+	// First is FirstOf the stream's first report, once it is declared: whoever generates the stream
+	// again knows from it, before declaring anything, whether it generates the same.
+	First string `json:"first,omitempty"`
+}
+
+// Digest is the SHA-256 of what the stream is generated from, its definition and files, whichever way
+// a checkout ends their lines.
+func (s StreamSource) Digest() string {
+	unix := func(text string) string { return strings.ReplaceAll(text, "\r\n", "\n") }
+	files := make(map[string]string, len(s.Files))
+	for name, text := range s.Files {
+		files[name] = unix(text)
+	}
+	b, _ := json.Marshal(struct { // strings alone: it cannot fail
+		Definition string            `json:"definition"`
+		Files      map[string]string `json:"files"`
+	}{unix(s.Definition), files})
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// FirstOf is the SHA-256 of a report's identities, one a line.
+func FirstOf(identities []string) string {
+	sum := sha256.Sum256([]byte(strings.Join(identities, "\n")))
+	return hex.EncodeToString(sum[:])
+}
+
+// MissingStream is a stream of a restored run whose identities did not all come back, and that only
+// its project can generate again: its fixtures call functions the orchestrator does not have.
+type MissingStream struct {
+	Stream  string `json:"stream"`
+	Seed    string `json:"seed"`
+	Store   string `json:"store"`
+	Locator string `json:"locator"`
+	// Identities is how many there are in all, or 0 where the orchestrator was lost before the suite
+	// had declared them all.
+	Identities int64 `json:"identities"`
+	Batch      int   `json:"batch"`
+	// Digest is the StreamSource's, and First its First.
+	Digest string `json:"digest"`
+	First  string `json:"first,omitempty"`
 }
 
 // StreamKept says whether the orchestrator can generate a stream again from its source, and why not.

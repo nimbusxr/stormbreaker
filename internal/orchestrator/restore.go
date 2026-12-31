@@ -142,6 +142,11 @@ func (o *Orchestrator) lacks(ctx context.Context, q querier, rec *runRecord) (bo
 			return no, err
 		}
 	}
+	for _, s := range rec.Project {
+		if no, err := missing(`select count(*) from run_project_streams where run_id = ? and stream = ? and store = ? and locator = ? and identities >= ?`, rec.Run, s.Stream, s.Store, s.Locator, s.Identities); no || err != nil {
+			return no, err
+		}
+	}
 	for _, e := range rec.Declared {
 		if no, err := missing(`select count(*) from footprint_entries where run_id = ? and dispatcher = ? and instance = ? and store = ? and locator = ? and digest = ?`,
 			rec.Run, protocol.Suite, protocol.Suite, e.Store, e.Locator, digest(pack(e.Identities))); no || err != nil {
@@ -206,8 +211,14 @@ func (o *Orchestrator) merge(ctx context.Context, tx *sql.Tx, rec *runRecord, by
 			return err
 		}
 	}
+	for _, s := range rec.Project {
+		if err := exec(`insert into run_project_streams (run_id, stream, store, locator, digest, first, identities, batch) values (?, ?, ?, ?, ?, ?, ?, ?)
+			on conflict do update set identities = max(identities, excluded.identities)`, rec.Run, s.Stream, s.Store, s.Locator, s.Digest, s.First, s.Identities, s.Batch); err != nil {
+			return err
+		}
+	}
 	for _, e := range rec.Declared {
-		if _, err := o.say(ctx, tx, rec.Run, protocol.Suite, protocol.Suite, "", e, now); err != nil {
+		if _, err := o.say(ctx, tx, rec.Run, protocol.Suite, protocol.Suite, e.Stream, e.FootprintEntry, now); err != nil {
 			return err
 		}
 	}
@@ -216,6 +227,13 @@ func (o *Orchestrator) merge(ctx context.Context, tx *sql.Tx, rec *runRecord, by
 			on conflict do update set identities = max(identities, excluded.identities)`, rec.Run, l.Store, l.Locator, l.Identities); err != nil {
 			return err
 		}
+	}
+	if err := o.markMissing(ctx, tx, rec.Run); err != nil {
+		return err
+	}
+	// What the dispatchers declared is in no record: the run is not over before each has been back.
+	if err := exec(`update run_dispatchers set awaited = 1 where run_id = ?`, rec.Run); err != nil {
+		return err
 	}
 	if err := o.restoring(ctx, tx, rec.Run, restoringStreams); err != nil {
 		return err
@@ -255,10 +273,14 @@ const restorersAtOnce = 2
 var restoreRetry = 5 * time.Second
 
 // Restore moves the restoring runs on: it declares their streams again, and ends the restoring of
-// those whose instances have all settled.
+// those whose instances have all settled. A run that went on without an instance it waits for is
+// restoring again once that one is back.
 func (o *Orchestrator) Restore(ctx context.Context) error {
 	if !o.issues() {
 		return nil
+	}
+	if err := o.comeBack(ctx); err != nil {
+		return err
 	}
 	rows, err := o.ro.QueryContext(ctx, `select id, restoring from runs where restoring != 0 and state != ? order by claims, opened_at`, protocol.StateClosed)
 	if err != nil {
@@ -418,14 +440,12 @@ func (o *Orchestrator) streamsDeclared(ctx context.Context, runID string, did *g
 			lost[[2]string{s.Store, s.Locator}] += n
 		}
 		for k, n := range lost {
-			has, err := declaredAt(ctx, tx, runID, k[0], k[1])
-			if err != nil {
+			if err := o.lose(ctx, tx, runID, k[0], k[1], n); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `insert into run_lost (run_id, store, locator, identities) values (?, ?, ?, ?)
-				on conflict do update set identities = max(identities, excluded.identities)`, runID, k[0], k[1], n+has); err != nil {
-				return err
-			}
+		}
+		if err := o.markMissing(ctx, tx, runID); err != nil {
+			return err
 		}
 		// The footprint is whole on the suite's side: only a round that begins from here counts.
 		if _, err := tx.ExecContext(ctx, `update runs set footprint_updated_at = ?, footprint_version = footprint_version + 1 where id = ?`, millis(o.now()), runID); err != nil {
@@ -436,6 +456,148 @@ func (o *Orchestrator) streamsDeclared(ctx context.Context, runID string, did *g
 		}
 		_, err = o.appendEvent(ctx, tx, runID, r.group, protocol.EventRestored)
 		return err
+	})
+}
+
+// lose says n identities more than are there were declared at a place.
+func (o *Orchestrator) lose(ctx context.Context, tx *sql.Tx, runID, store, locator string, n int64) error {
+	has, err := declaredAt(ctx, tx, runID, store, locator)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `insert into run_lost (run_id, store, locator, identities) values (?, ?, ?, ?)
+		on conflict do update set identities = max(identities, excluded.identities)`, runID, store, locator, n+has)
+	return err
+}
+
+// markMissing looks at which of the streams only the run's project can generate did not all come back.
+// The record holds the identities of a small one, and then nothing of it is missing.
+func (o *Orchestrator) markMissing(ctx context.Context, tx *sql.Tx, runID string) error {
+	all, err := o.projectStreams(ctx, tx, runID)
+	if err != nil || len(all) == 0 {
+		return err
+	}
+	lost, err := o.lostPlaces(ctx, tx, runID)
+	if err != nil {
+		return err
+	}
+	for _, s := range all {
+		// How many there are is not known until the suite has declared them all: until then the record
+		// says how many it had.
+		missing := lost[[2]string{s.Store, s.Locator}] > 0
+		if s.Identities > 0 {
+			has, err := declared(ctx, tx, runID, s.Stream, s.Store, s.Locator)
+			if err != nil {
+				return err
+			}
+			if missing = has < s.Identities; missing {
+				if err := o.lose(ctx, tx, runID, s.Store, s.Locator, s.Identities-has); err != nil {
+					return err
+				}
+			}
+		}
+		if missing == s.missing {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `update run_project_streams set missing = ? where run_id = ? and stream = ? and store = ? and locator = ?`,
+			missing, runID, s.Stream, s.Store, s.Locator); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// missingStreams are the streams a restored run stays open for.
+func (o *Orchestrator) missingStreams(ctx context.Context, q querier, r *runRow) ([]protocol.MissingStream, error) {
+	if !r.restored || r.state == protocol.StateClosed {
+		return nil, nil
+	}
+	all, err := o.projectStreams(ctx, q, r.id)
+	if err != nil {
+		return nil, err
+	}
+	var out []protocol.MissingStream
+	for _, s := range all {
+		if !s.missing {
+			continue
+		}
+		seed, err := streamSeed(ctx, q, r.id, s.Stream)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, protocol.MissingStream{Stream: s.Stream, Seed: seed, Store: s.Store, Locator: s.Locator, Identities: s.Identities, Batch: s.Batch, Digest: s.Digest, First: s.First})
+	}
+	return out, nil
+}
+
+func describeMissing(missing []protocol.MissingStream) string {
+	out := make([]string, len(missing))
+	for i, s := range missing {
+		out[i] = fmt.Sprintf("the %s stream's identities at %s:%s", s.Stream, s.Store, s.Locator)
+	}
+	return strings.Join(out, ", ")
+}
+
+// roundsAgain has every instance on a run run its prepare rounds again.
+func (o *Orchestrator) roundsAgain(ctx context.Context, tx *sql.Tx, r *runRow) error {
+	if err := o.restoring(ctx, tx, r.id, restoringRounds); err != nil {
+		return err
+	}
+	_, err := o.appendEvent(ctx, tx, r.id, r.group, protocol.EventRestored)
+	return err
+}
+
+// comeBack has every instance run its prepare rounds again on a run that went on without one, now that
+// one is back: it declares again what it had, and the others may have to clean up after that too.
+func (o *Orchestrator) comeBack(ctx context.Context) error {
+	type back struct{ run, name, instance string }
+	find := func(q querier) ([]back, error) {
+		rows, err := q.QueryContext(ctx, `select rd.run_id, rd.name, rd.instance from run_dispatchers rd
+			join runs r on r.id = rd.run_id
+			join dispatchers d on d.name = rd.name and d.instance = rd.instance
+			where rd.awaited = 1 and r.restoring = ? and r.state != ? and d.lease_expires_at > ? order by rd.run_id, rd.name, rd.instance`,
+			restoringNot, protocol.StateClosed, millis(o.now()))
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var all []back
+		for rows.Next() {
+			var b back
+			if err := rows.Scan(&b.run, &b.name, &b.instance); err != nil {
+				return nil, err
+			}
+			all = append(all, b)
+		}
+		return all, rows.Err()
+	}
+	return o.decideThenWrite(ctx, func(q querier) (bool, error) { all, err := find(q); return len(all) > 0, err }, func(tx *sql.Tx) error {
+		all, err := find(tx)
+		if err != nil {
+			return err
+		}
+		names := map[string][]string{}
+		for _, b := range all {
+			// It is reachable again, so the run waits for its rounds however long they take.
+			if _, err := tx.ExecContext(ctx, `update run_dispatchers set state = ?, detail = null, last_status = null where run_id = ? and name = ? and instance = ?`,
+				protocol.InstanceAcknowledged, b.run, b.name, b.instance); err != nil {
+				return err
+			}
+			names[b.run] = append(names[b.run], b.name+"/"+b.instance)
+		}
+		for run, who := range names {
+			r, err := o.runRow(ctx, tx, run)
+			if err != nil {
+				return err
+			}
+			if err := o.logRun(ctx, tx, run, "orchestrator", strings.Join(who, ", ")+" "+plural(int64(len(who)), "is", "are")+" back; every instance runs its prepare rounds again"); err != nil {
+				return err
+			}
+			if err := o.roundsAgain(ctx, tx, r); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 
@@ -488,8 +650,9 @@ func (o *Orchestrator) regenerate(ctx context.Context, r *runRow, s recordSource
 // settledAgain says whether every instance on a restoring run has settled again on its footprint as
 // it is, or is gone. One that is blocked, or whose hook fails, is waited for: a cleanup that went on
 // without its declarations would leave what they name behind. The cleanup deadline bounds the wait.
-// An unreachable one has the readiness timeout to come back in: whatever took the orchestrator's
-// storage may have taken the dispatcher with it.
+// An unreachable one has the readiness timeout to come back in, as whatever took the orchestrator's
+// storage may have taken the dispatcher with it. After that the others clean up without it, and the
+// run stays open for it (comeBack).
 func (o *Orchestrator) settledAgain(ctx context.Context, q querier, runID string) (*runRow, bool, error) {
 	r, err := o.runRow(ctx, q, runID)
 	if err != nil || r.restoring != restoringRounds || r.state == protocol.StateClosed {
@@ -508,20 +671,50 @@ func (o *Orchestrator) settledAgain(ctx context.Context, q querier, runID string
 	}), nil
 }
 
-// restoredNow ends a run's restoring: it goes on from the state it is in. A cleanup opens now, for
-// its hold and its deadline.
+// restoredNow ends a run's restoring: it goes on from the state it is in. A cleanup that was called
+// for meanwhile opens now, for its hold and its deadline.
 func (o *Orchestrator) restoredNow(ctx context.Context, tx *sql.Tx, r *runRow) error {
-	if _, err := tx.ExecContext(ctx, `update runs set restoring = ?, cleanup_at = case when state = ? then ? else cleanup_at end where id = ?`,
+	if _, err := tx.ExecContext(ctx, `update runs set restoring = ?, cleanup_at = case when state = ? and cleanup_at >= restoring_since then ? else cleanup_at end where id = ?`,
 		restoringNot, protocol.StateCleanup, millis(o.now()), r.id); err != nil {
 		return err
 	}
-	text := "every instance has settled again; the run goes on"
+	if _, err := tx.ExecContext(ctx, `update run_dispatchers set awaited = 0 where run_id = ? and state = ?`, r.id, protocol.InstancePrepared); err != nil {
+		return err
+	}
+	ds, err := o.runDispatchers(ctx, tx, r.id)
+	if err != nil {
+		return err
+	}
+	missing, err := o.missingStreams(ctx, tx, r)
+	if err != nil {
+		return err
+	}
+	var away []string
+	for _, d := range ds {
+		if d.awaited {
+			away = append(away, d.name+"/"+d.instance)
+		}
+	}
+	text := "every instance has settled again"
+	if len(away) > 0 {
+		text = "every instance that is there has settled again"
+	}
 	if r.state == protocol.StateCleanup {
-		text = "every instance has settled again; cleanup goes on"
+		text += "; cleanup goes on"
+	} else {
+		text += "; the run goes on"
+	}
+	until := fmt.Sprintf(", until the cleanup deadline (%s)", o.cfg.CleanupDeadline)
+	if len(away) > 0 {
+		text += ". The run stays open for " + strings.Join(away, ", ") + " to come back and clean up" + until
+	}
+	if len(missing) > 0 {
+		text += ". It stays open for " + describeMissing(missing) + ", which were lost and which only its project can generate again" + until +
+			": run `axx stormbreaker restore " + r.id + "` there, at the commit the suite ran at"
 	}
 	if err := o.logRun(ctx, tx, r.id, "orchestrator", text); err != nil {
 		return err
 	}
-	_, err := o.appendEvent(ctx, tx, r.id, r.group, protocol.EventRestored)
+	_, err = o.appendEvent(ctx, tx, r.id, r.group, protocol.EventRestored)
 	return err
 }

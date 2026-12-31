@@ -77,8 +77,10 @@ type runRecord struct {
 	Sources     []recordSource       `json:"sources,omitempty"`
 	// Files are the sources' specs, as JSON, by their SHA-256.
 	Files map[string]json.RawMessage `json:"files,omitempty"`
+	// Project are the streams only the run's project can generate.
+	Project []projectStream `json:"project,omitempty"`
 	// Declared are the identities held by value, a report at a time, as the suite made them.
-	Declared []protocol.FootprintEntry `json:"declared,omitempty"`
+	Declared []recordReport `json:"declared,omitempty"`
 	// Lost are the places where some did not fit, and how many the suite declared there in all.
 	Lost []recordPlace `json:"lost,omitempty"`
 }
@@ -97,6 +99,24 @@ type recordSource struct {
 	Files      string `json:"files"`
 	Identities int64  `json:"identities"`
 	Batch      int    `json:"batch"`
+}
+
+// projectStream is a stream only the run's project can generate, and where its identities are declared.
+type projectStream struct {
+	Stream     string `json:"stream"`
+	Store      string `json:"store"`
+	Locator    string `json:"locator"`
+	Digest     string `json:"digest"`
+	First      string `json:"first,omitempty"`
+	Identities int64  `json:"identities"` // 0 until the suite has declared them all
+	Batch      int    `json:"batch"`
+	missing    bool
+}
+
+// recordReport is a report of the suite's, and the stream it is from, if it is from one.
+type recordReport struct {
+	Stream string `json:"stream,omitempty"`
+	protocol.FootprintEntry
 }
 
 type recordPlace struct {
@@ -244,6 +264,9 @@ func (o *Orchestrator) gather(ctx context.Context, q querier, r *runRow) (*runRe
 		}
 		rec.Files[s.Files] = b
 	}
+	if rec.Project, err = o.projectStreams(ctx, q, r.id); err != nil {
+		return nil, err
+	}
 	missing, err := o.lostPlaces(ctx, q, r.id)
 	if err != nil {
 		return nil, err
@@ -253,7 +276,7 @@ func (o *Orchestrator) gather(ctx context.Context, q querier, r *runRow) (*runRe
 		partly[k] = true
 	}
 	// What the suite declared that no source gives: by value while it fits, then by its number.
-	rows, err := q.QueryContext(ctx, `select e.id, e.store, e.locator, length(b.identities) from footprint_entries e
+	rows, err := q.QueryContext(ctx, `select e.id, coalesce(e.stream, ''), e.store, e.locator, length(b.identities) from footprint_entries e
 		join footprint_blobs b on b.entry_id = e.id
 		where e.run_id = ? and e.dispatcher = ? and e.resolution = ? and not exists
 			(select 1 from run_sources s where s.run_id = e.run_id and s.stream = e.stream and s.store = e.store and s.locator = e.locator)
@@ -265,10 +288,10 @@ func (o *Orchestrator) gather(ctx context.Context, q querier, r *runRow) (*runRe
 	weight := 0
 	var fit []int64
 	for rows.Next() {
-		e := protocol.FootprintEntry{Resolution: protocol.ResolutionExpected}
+		e := recordReport{FootprintEntry: protocol.FootprintEntry{Resolution: protocol.ResolutionExpected}}
 		var id int64
 		var weighs int
-		if err := rows.Scan(&id, &e.Store, &e.Locator, &weighs); err != nil {
+		if err := rows.Scan(&id, &e.Stream, &e.Store, &e.Locator, &weighs); err != nil {
 			return nil, err
 		}
 		if weight += weighs; weight > recordDeclaredLimit {
@@ -327,6 +350,24 @@ func (o *Orchestrator) runSources(ctx context.Context, q querier, runID string) 
 	for rows.Next() {
 		var s recordSource
 		if err := rows.Scan(&s.Stream, &s.Store, &s.Locator, &s.Definition, &s.Files, &s.Identities, &s.Batch); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+func (o *Orchestrator) projectStreams(ctx context.Context, q querier, runID string) ([]projectStream, error) {
+	rows, err := q.QueryContext(ctx, `select stream, store, locator, digest, first, identities, batch, missing from run_project_streams
+		where run_id = ? order by stream, store, locator`, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []projectStream
+	for rows.Next() {
+		var s projectStream
+		if err := rows.Scan(&s.Stream, &s.Store, &s.Locator, &s.Digest, &s.First, &s.Identities, &s.Batch, &s.missing); err != nil {
 			return nil, err
 		}
 		out = append(out, s)
@@ -399,7 +440,6 @@ func declared(ctx context.Context, q querier, runID, stream, store, locator stri
 	return n, err
 }
 
-// errEnough stops generating a stream once there is enough of it.
 // defaultBatch is how many identities a stream is declared by, where its suite does not say.
 const defaultBatch = 25_000
 
@@ -418,11 +458,12 @@ func sourced(ctx context.Context, q querier, runID string, rep protocol.Footprin
 	return true, nil
 }
 
+// errEnough stops generating a stream once there is enough of it.
 var errEnough = errors.New("enough")
 
 // SetStreamSource takes what a stream the suite declared at a place is generated from, for the run's
-// record. It keeps it only if it can generate the stream itself: it makes the suite's first report
-// there again, and compares.
+// record. Whether it can generate the stream itself it finds out by making the suite's first report
+// there again, and comparing. One it cannot, it knows the project's sources of by their digest.
 func (o *Orchestrator) SetStreamSource(ctx context.Context, runID, stream string, src protocol.StreamSource) (*protocol.StreamKept, error) {
 	if blank(src.Store) || blank(src.Locator) || src.Definition == "" || src.Identities < 0 || src.Batch < 0 {
 		return nil, refuse(http.StatusBadRequest, "a stream's source has its definition, the store and locator its identities were declared at, and how many there are")
@@ -458,46 +499,104 @@ func (o *Orchestrator) SetStreamSource(ctx context.Context, runID, stream string
 		return nil, err
 	}
 	return &protocol.StreamKept{Regenerates: why == "", Why: why}, o.tx(ctx, func(tx *sql.Tx) error {
-		if why == "" {
-			if _, err := tx.ExecContext(ctx, `insert or replace into run_sources (run_id, stream, store, locator, definition, files, identities, batch)
-				values (?, ?, ?, ?, ?, ?, ?, ?)`, runID, s.Stream, s.Store, s.Locator, s.Definition, s.Files, s.Identities, s.Batch); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `insert into run_source_files (run_id, hash, files) values (?, ?, ?) on conflict do nothing`, runID, s.Files, files); err != nil {
-				return err
-			}
-			has, err := declared(ctx, tx, runID, s.Stream, s.Store, s.Locator)
-			if err != nil {
-				return err
-			}
-			if has < s.Identities {
-				// The orchestrator started on an older copy of its store while the suite declared
-				// them: it declares what is missing itself.
-				if err := o.restoring(ctx, tx, runID, restoringStreams); err != nil {
-					return err
-				}
-			}
-		} else if s.Identities == 0 {
-			return nil // it is said once they are declared
-		} else if _, err := tx.ExecContext(ctx, `delete from run_sources where run_id = ? and stream = ? and store = ? and locator = ?`, runID, s.Stream, s.Store, s.Locator); err != nil {
+		if why != "" {
+			return o.setProjectStream(ctx, tx, r.id, projectStream{Stream: stream, Store: s.Store, Locator: s.Locator, Digest: src.Digest(), First: src.First, Identities: s.Identities, Batch: s.Batch}, why)
+		}
+		if _, err := tx.ExecContext(ctx, `insert or replace into run_sources (run_id, stream, store, locator, definition, files, identities, batch)
+			values (?, ?, ?, ?, ?, ?, ?, ?)`, runID, s.Stream, s.Store, s.Locator, s.Definition, s.Files, s.Identities, s.Batch); err != nil {
 			return err
-		} else if err := o.logRun(ctx, tx, runID, "orchestrator", fmt.Sprintf("cannot generate the %s stream itself (%s): the run's record holds its identities while they are few, and past that only the suite can declare them again", stream, why)); err != nil {
+		}
+		if _, err := tx.ExecContext(ctx, `insert into run_source_files (run_id, hash, files) values (?, ?, ?) on conflict do nothing`, runID, s.Files, files); err != nil {
 			return err
+		}
+		has, err := declared(ctx, tx, runID, s.Stream, s.Store, s.Locator)
+		if err != nil {
+			return err
+		}
+		if has < s.Identities {
+			// The orchestrator started on an older copy of its store while the suite declared
+			// them: it declares what is missing itself.
+			if err := o.restoring(ctx, tx, runID, restoringStreams); err != nil {
+				return err
+			}
 		}
 		if err := o.bump(ctx, tx, runID); err != nil {
 			return err
 		}
-		_, err := o.appendEvent(ctx, tx, runID, r.group, protocol.EventRecordUpdated)
+		_, err = o.appendEvent(ctx, tx, runID, r.group, protocol.EventRecordUpdated)
 		return err
 	})
 }
 
+// setProjectStream keeps what the run's project can generate a stream again from, and what tells it
+// that it generates the same. A stream the run was missing it has back once all of it is declared.
+func (o *Orchestrator) setProjectStream(ctx context.Context, tx *sql.Tx, runID string, s projectStream, why string) error {
+	r, err := o.runRow(ctx, tx, runID)
+	if err != nil {
+		return err
+	}
+	place := []any{runID, s.Stream, s.Store, s.Locator}
+	var known int64
+	var missing bool
+	err = tx.QueryRowContext(ctx, `select identities, missing from run_project_streams where run_id = ? and stream = ? and store = ? and locator = ?`, place...).Scan(&known, &missing)
+	had := err == nil
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if !had || (s.Identities > 0 && s.Identities != known) {
+		if _, err := tx.ExecContext(ctx, `insert into run_project_streams (run_id, stream, store, locator, digest, first, identities, batch) values (?, ?, ?, ?, ?, ?, ?, ?)
+			on conflict do update set digest = excluded.digest, first = excluded.first, identities = excluded.identities, batch = excluded.batch`,
+			append(place, s.Digest, s.First, s.Identities, s.Batch)...); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `delete from run_sources where run_id = ? and stream = ? and store = ? and locator = ?`, place...); err != nil {
+			return err
+		}
+		if !had {
+			if err := o.logRun(ctx, tx, runID, "orchestrator", fmt.Sprintf("cannot generate the %s stream itself (%s): the run's record holds its identities while they are few, and past that only the suite, or its project, can declare them again", s.Stream, why)); err != nil {
+				return err
+			}
+		}
+		if err := o.bump(ctx, tx, runID); err != nil {
+			return err
+		}
+		if _, err := o.appendEvent(ctx, tx, runID, r.group, protocol.EventRecordUpdated); err != nil {
+			return err
+		}
+	}
+	if !missing || s.Identities == 0 {
+		return nil
+	}
+	has, err := declared(ctx, tx, runID, s.Stream, s.Store, s.Locator)
+	if err != nil || has < s.Identities {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `update run_project_streams set missing = 0 where run_id = ? and stream = ? and store = ? and locator = ?`, place...); err != nil {
+		return err
+	}
+	if err := o.logRun(ctx, tx, runID, "orchestrator", fmt.Sprintf("has the %s stream's %d identities at %s:%s again; every instance runs its prepare rounds again", s.Stream, s.Identities, s.Store, s.Locator)); err != nil {
+		return err
+	}
+	if r.restoring == restoringStreams {
+		return nil // the rounds are still to come
+	}
+	return o.roundsAgain(ctx, tx, r)
+}
+
+// streamSeed is the seed the run generates a stream from: its id, unless the suite said another.
+func streamSeed(ctx context.Context, q querier, runID, stream string) (string, error) {
+	seed := runID
+	err := q.QueryRowContext(ctx, `select seed from run_streams where run_id = ? and name = ?`, runID, stream).Scan(&seed)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return seed, err
+}
+
 // openSource opens a source's stream for its run.
 func (o *Orchestrator) openSource(ctx context.Context, q querier, r *runRow, s recordSource, files map[string]string) (*streams.Stream, error) {
-	seed := r.id
-	switch err := q.QueryRowContext(ctx, `select seed from run_streams where run_id = ? and name = ?`, r.id, s.Stream).Scan(&seed); {
-	case errors.Is(err, sql.ErrNoRows):
-	case err != nil:
+	seed, err := streamSeed(ctx, q, r.id, s.Stream)
+	if err != nil {
 		return nil, err
 	}
 	work := ""
@@ -526,11 +625,15 @@ func (o *Orchestrator) regenerates(ctx context.Context, r *runRow, s recordSourc
 		}
 		return batch, "", nil
 	}
-	// Every report of a stream but its last holds as many identities.
+	// Every report of a stream but its last holds as many identities: a suite that does not say how
+	// many made its largest of them.
 	place := []any{r.id, protocol.Suite, protocol.Suite, s.Store, s.Locator}
 	if err := o.ro.QueryRowContext(ctx, `select coalesce(max(identity_count), 0) from footprint_entries indexed by footprint_said
 		where run_id = ? and dispatcher = ? and instance = ? and store = ? and locator = ? and stream = ?`, append(place, s.Stream)...).Scan(&batch); err != nil {
 		return 0, "", err
+	}
+	if batch > 0 && s.Batch > 0 {
+		batch = s.Batch
 	}
 	if batch == 0 {
 		return 0, "", refuse(http.StatusConflict, "%s has no identities declared from the %s stream at %s:%s: declare them first, naming the stream", r.id, s.Stream, s.Store, s.Locator)

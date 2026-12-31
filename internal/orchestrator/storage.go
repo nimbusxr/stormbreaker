@@ -160,6 +160,7 @@ func (o *Orchestrator) Prune(ctx context.Context) (int, error) {
 				`delete from run_streams where run_id = ?`,
 				`delete from run_sources where run_id = ?`,
 				`delete from run_source_files where run_id = ?`,
+				`delete from run_project_streams where run_id = ?`,
 				`delete from run_lost where run_id = ?`,
 				`delete from run_log where run_id = ?`,
 				`delete from runs where id = ?`,

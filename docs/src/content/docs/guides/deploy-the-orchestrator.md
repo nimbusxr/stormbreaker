@@ -111,6 +111,8 @@ Each run's suite and dispatchers then keep the run's **record**, sealed with the
 | New runs, after a start | at once | after one `--lease` (30 s), while the runs it lost come back |
 | What can lose a run | losing the volume | losing the orchestrator, the run's suite and every dispatcher on it, all at once |
 
+**A dispatcher that is slow to come back is waited for.** The others clean up after two minutes without it, and the run stays open: when it is back, however much later, it declares again what it had and cleans it up. That lasts until the cleanup deadline (`--cleanup-deadline`, 24 h), and after `--cleanup-hold` other runs may open meanwhile.
+
 **If they do all go at once**, the run's suite left its record in `.axx/stormbreaker`, beside its `axx.yaml`. Keep that directory when a CI job fails. Once the dispatchers are back, the run is cleaned up from it:
 
 ```sh
@@ -122,9 +124,25 @@ Know this before you rely on it:
 - **Set the key once every dispatcher is upgraded.** With a record key, the orchestrator refuses a dispatcher too old to keep records.
 - **Keep the key.** Records sealed with another do not open. Change it when no run is open.
 - **Set `--store-limit` below the disk's limit.** A pod's disk looks as large as its node's, and the node evicts a pod that takes more than its share.
-- **Streams that call your own Go functions** can only be declared again by their suite: the orchestrator does not have the functions. If the suite is gone too, what the record could not hold is lost, and the run closes `unfinished`, saying how much and where. The suite's log says so when it declares such a stream.
+- **Streams that call your own Go functions** take one step of yours if their suite is gone too ([below](#a-stream-that-calls-your-own-go-functions)).
 
 A record key does no harm on a volume, where it covers the volume's loss and a restored backup. See [ADR 0029](https://github.com/nimbusxr/stormbreaker/blob/main/docs/adr/0029-runs-outlive-the-orchestrators-storage.md).
+
+### A stream that calls your own Go functions
+
+The orchestrator does not have the functions, so it cannot generate such a stream again. While the run's suite is there, the suite declares it again itself. A stream of a few tens of thousands of identities comes back either way, as they fit in the run's record.
+
+A larger one, whose suite is gone, only its project can generate. The run cleans up everything else and stays open for it, and its journal says what to run:
+
+```sh
+axx stormbreaker restore run-1f3a9c20
+```
+
+Run it in the test project, **at the commit the suite ran at**, within the cleanup deadline. It generates the stream with the project's own functions, checks that it is the one the suite declared, and declares it; the dispatchers then clean up after it. If the files, or what the functions return, have changed since, it says so and declares nothing.
+
+If the orchestrator does not have the run at all, give the command the run's record file in place of its id. It does what `stormbreaker runs restore` does first.
+
+If nobody runs it in time, the run closes `unfinished`, and its journal says how many identities were left, and where.
 
 ### Keep a copy in a bucket
 
@@ -173,7 +191,8 @@ Tested with Litestream 0.5.21, copying to a directory in the bucket's place, und
 - `stormbreaker_runs_unfinished` growing: a cleanup ran past its deadline, and its journal says who did not finish;
 - `stormbreaker_notifications{status="exhausted"}` growing: notifications are not reaching an instance, which stays on its runs only while it still reports through the event feed;
 - `stormbreaker_dispatcher_instances{lease="lapsed"}` growing: registrations that went away;
-- `stormbreaker_runs_restoring` above zero for longer than a cleanup takes: a run is waiting for a dispatcher that has not come back;
+- `stormbreaker_runs_awaiting` above zero for more than a few minutes: a run that was put together again waits for a dispatcher to come back, or for [its project to generate a stream](#a-stream-that-calls-your-own-go-functions), and its journal says which;
+- `stormbreaker_runs_restoring` above zero for longer than a cleanup takes: a dispatcher of a run being put together again is blocked, or its `Prepare` fails;
 - `stormbreaker_volume_free_bytes` nearing `stormbreaker_volume_reserve_bytes`;
 - `rate(stormbreaker_writer_busy_seconds_total[5m])` above 0.7: its one writer is busy 70% of the time and requests start to queue for it. Add CPU or faster storage ([scale](/explanations/scale/#what-limits-it)).
 

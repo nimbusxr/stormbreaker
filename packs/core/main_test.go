@@ -9,9 +9,10 @@ import (
 	"testing"
 )
 
-// atOnce is how many parallel tests run together. The slow ones wait for leases and patience to run
-// out, and hardly use a processor: one for each, go test's own number, only makes the rest wait too.
-const atOnce = 12
+// atOnce is how many parallel tests run together. The slow ones mostly wait for leases and patience
+// to run out: one for each processor, go test's own number, only makes the rest wait too. Many more
+// than that, and a small CI machine is too slow to keep their leases.
+const atOnce = 8
 
 func TestMain(m *testing.M) {
 	flag.Parse()

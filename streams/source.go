@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/nimbusxr/axx/fixtures"
 )
 
 // specs are the endings of the files the fixture factory generates from: factories, fixtures,
@@ -65,7 +67,8 @@ func isSpec(name string) bool {
 
 // OpenSources opens a stream for a run from its definition and the specs Sources read, wherever they
 // were read: it writes them under work for as long as it takes to load them. The records are the ones
-// Open gives over the original files, as long as every function they call is registered here too.
+// Open gives over the original files, where every function they call is axx's or one of opts': what
+// Register added here is this program's own, and nothing the sources' project knows of.
 func OpenSources(work, name string, definition []byte, files map[string]string, opts Options) (*Stream, error) {
 	def, err := Parse(name, definition)
 	if err != nil {
@@ -89,5 +92,9 @@ func OpenSources(work, name string, definition []byte, files map[string]string, 
 			return nil, err
 		}
 	}
-	return Open(def, dir, opts)
+	lib, err := fixtures.Load(fixtures.DefaultConfig(dir), opts.Functions...)
+	if err != nil {
+		return nil, err
+	}
+	return OpenWith(def, lib, opts)
 }
