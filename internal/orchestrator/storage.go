@@ -26,6 +26,12 @@ func (o *Orchestrator) room() (uint64, bool) {
 		return 0, false
 	}
 	free, ok := volumeFree(filepath.Dir(o.cfg.DB))
+	// Pages that dropped identities freed are written again before the file grows.
+	_, reusable, err := o.storeSize(context.Background())
+	if err != nil {
+		reusable = 0
+	}
+	free += uint64(reusable)
 	if o.cfg.StoreLimit <= 0 {
 		return free, ok
 	}
@@ -35,11 +41,7 @@ func (o *Orchestrator) room() (uint64, bool) {
 			used += fi.Size()
 		}
 	}
-	// Pages that pruning freed are written again before the file grows.
-	if _, reusable, err := o.storeSize(context.Background()); err == nil {
-		used -= reusable
-	}
-	left := uint64(max(0, o.cfg.StoreLimit-used))
+	left := uint64(max(0, o.cfg.StoreLimit-used+reusable))
 	if !ok || left < free {
 		return left, true
 	}
@@ -51,6 +53,12 @@ func (o *Orchestrator) room() (uint64, bool) {
 func (o *Orchestrator) mustHaveRoom(what string) error {
 	if o.cfg.DiskReserve <= 0 {
 		return nil
+	}
+	// Every report asks: with no limit, the volume mostly answers without a query.
+	if o.cfg.StoreLimit <= 0 {
+		if free, ok := volumeFree(filepath.Dir(o.cfg.DB)); !ok || free >= uint64(o.cfg.DiskReserve) {
+			return nil
+		}
 	}
 	free, ok := o.room()
 	if !ok || free >= uint64(o.cfg.DiskReserve) {
@@ -71,18 +79,63 @@ func (o *Orchestrator) storeSize(ctx context.Context) (size, reusable int64, err
 	return pages * pageSize, free * pageSize, nil
 }
 
-// footprintKept refuses to read a run's identities once the footprint retention dropped them.
+// footprintKept refuses to read a run's identities once they are dropped.
 func (o *Orchestrator) footprintKept(ctx context.Context, runID string) error {
 	if _, err := o.runRow(ctx, o.ro, runID); err != nil {
 		return err
 	}
-	var pruned bool
-	if err := o.ro.QueryRowContext(ctx, `select footprint_pruned from runs where id = ?`, runID).Scan(&pruned); err != nil {
+	var dropped, left bool
+	if err := o.ro.QueryRowContext(ctx, `select footprint_pruned != 0, left_behind from runs where id = ?`, runID).Scan(&dropped, &left); err != nil {
 		return err
 	}
-	if pruned {
-		return refuse(http.StatusGone, "run %s's identities were dropped %s after it closed (the footprint retention); its journal still counts them by place, "+
-			"and its streams can generate them again", runID, o.cfg.FootprintRetention)
+	const still = "its journal still counts them by place, and its streams can generate them again"
+	switch {
+	case dropped && left:
+		return refuse(http.StatusGone, "run %s's identities were dropped %s after it closed (the footprint retention); %s", runID, o.cfg.FootprintRetention, still)
+	case dropped:
+		return refuse(http.StatusGone, "run %s closed with everything it created cleaned up, and dropped its identities then; %s", runID, still)
+	}
+	return nil
+}
+
+// settleFootprint decides, as a run closes, what becomes of its identities (ADR 0030). A run that left
+// something behind keeps them, for whoever cleans it up. Nobody asks for the others again: they are
+// refused from here on, and dropFootprints deletes them. It says whether the run left something.
+func (o *Orchestrator) settleFootprint(ctx context.Context, q querier, runID string, left bool) (bool, error) {
+	// It is unfinished too if some of its identities were lost with the storage (sayLost).
+	err := q.QueryRowContext(ctx, `update runs set left_behind = max(?, unfinished), footprint_pruned = case when max(?, unfinished) = 1 then 0 else 2 end
+		where id = ? returning left_behind`, left, left, runID).Scan(&left)
+	return left, err
+}
+
+// keptFor is how a journal says how long what a run left behind can be looked up: for the footprint
+// retention, or until something, if it is said.
+func (o *Orchestrator) keptFor(claims int64, until string) string {
+	if claims == 0 {
+		return ""
+	}
+	if until != "" {
+		until = ", or until " + until
+	}
+	return fmt.Sprintf("; the run keeps its identities for %s%s", o.cfg.FootprintRetention, until)
+}
+
+// dropFootprints deletes the identities of the runs that have no more use for them.
+func (o *Orchestrator) dropFootprints(ctx context.Context) error {
+	ids, err := strings0(o.ro.QueryContext(ctx, `select id from runs where footprint_pruned = 2`))
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if err := o.deleteInBatches(ctx, dropBlobs, id); err != nil {
+			return err
+		}
+		if err := o.tx(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `update runs set footprint_pruned = 1 where id = ? and footprint_pruned = 2`, id)
+			return err
+		}); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -111,10 +164,14 @@ func (o *Orchestrator) deleteInBatches(ctx context.Context, stmt string, args ..
 	}
 }
 
-// Prune gives closed runs' room back. A run closed longer ago than the footprint retention loses
-// its identities (its journal still counts them by place), and one closed longer ago than the
-// retention goes with everything recorded about it. Both go a batch at a time, and the freed
-// pages go back to the volume.
+// dropBlobs deletes a batch of a run's identities.
+var dropBlobs = `delete from footprint_blobs where entry_id in (select e.id from footprint_entries e
+	join footprint_blobs b on b.entry_id = e.id where e.run_id = ? limit ` + fmt.Sprint(pruneBatch) + `)`
+
+// Prune gives closed runs' room back. A run that left something behind loses its identities once it
+// closed longer ago than the footprint retention (its journal still counts them by place), and any
+// run that closed longer ago than the retention goes with everything recorded about it. Both go a
+// batch at a time, and the freed pages go back to the volume.
 func (o *Orchestrator) Prune(ctx context.Context) (int, error) {
 	closedBefore := func(d time.Duration) int64 { return millis(o.now().Add(-d)) }
 	kept, err := strings0(o.db.QueryContext(ctx, `select id from runs where state = ? and footprint_pruned = 0 and coalesce(closed_at, opened_at) < ?`,
@@ -123,19 +180,23 @@ func (o *Orchestrator) Prune(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	for _, id := range kept {
-		if err := o.deleteInBatches(ctx, `delete from footprint_blobs where entry_id in (select e.id from footprint_entries e
-			join footprint_blobs b on b.entry_id = e.id where e.run_id = ? limit `+fmt.Sprint(pruneBatch)+`)`, id); err != nil {
-			return 0, err
-		}
 		if err := o.tx(ctx, func(tx *sql.Tx) error {
-			if _, err := tx.ExecContext(ctx, `update runs set footprint_pruned = 1 where id = ?`, id); err != nil {
+			// Its cleanup may have opened again since, for an instance that came back.
+			res, err := tx.ExecContext(ctx, `update runs set footprint_pruned = 2 where id = ? and state = ? and footprint_pruned = 0`, id, protocol.StateClosed)
+			if err != nil {
 				return err
+			}
+			if n, _ := res.RowsAffected(); n == 0 {
+				return nil
 			}
 			return o.logRun(ctx, tx, id, "orchestrator", fmt.Sprintf("its identities are dropped, %s after it closed (the footprint retention); "+
 				"what it claimed, by place, stays here until it goes after %s", o.cfg.FootprintRetention, o.cfg.Retention))
 		}); err != nil {
 			return 0, err
 		}
+	}
+	if err := o.dropFootprints(ctx); err != nil {
+		return 0, err
 	}
 	gone, err := strings0(o.db.QueryContext(ctx, `select id from runs where state = ? and coalesce(closed_at, opened_at) < ?`,
 		"closed", closedBefore(o.cfg.Retention)))
@@ -145,7 +206,7 @@ func (o *Orchestrator) Prune(ctx context.Context) (int, error) {
 	for _, id := range gone {
 		batch := fmt.Sprint(pruneBatch)
 		for _, stmt := range []string{
-			`delete from footprint_blobs where entry_id in (select e.id from footprint_entries e join footprint_blobs b on b.entry_id = e.id where e.run_id = ? limit ` + batch + `)`,
+			dropBlobs,
 			`delete from footprint_entries where id in (select id from footprint_entries where run_id = ? limit ` + batch + `)`,
 			`delete from deliveries where rowid in (select d.rowid from deliveries d join events e on e.seq = d.event_seq where e.run_id = ? limit ` + batch + `)`,
 		} {
@@ -174,14 +235,26 @@ func (o *Orchestrator) Prune(ctx context.Context) (int, error) {
 			return 0, err
 		}
 	}
-	if len(kept)+len(gone) > 0 {
-		// Give the freed pages back to the volume, where the database was made to (auto_vacuum
-		// incremental); elsewhere this does nothing, and the pages are reused instead.
-		if _, err := o.db.ExecContext(ctx, `pragma incremental_vacuum`); err != nil {
-			return 0, err
+	return len(gone), o.vacuum(ctx)
+}
+
+// vacuumPages is how many free pages go back to the volume in one transaction.
+const vacuumPages = 4096
+
+// vacuum gives the freed pages back to the volume, where the database was made to (auto_vacuum
+// incremental); elsewhere it does nothing, and the pages are reused instead. A few at a time: a large
+// run frees gigabytes, and every write waits for the writer.
+func (o *Orchestrator) vacuum(ctx context.Context) error {
+	for before := int64(-1); ; {
+		var free int64
+		if err := o.db.QueryRowContext(ctx, `pragma freelist_count`).Scan(&free); err != nil || free == 0 || free == before {
+			return err
+		}
+		before = free
+		if _, err := o.db.ExecContext(ctx, fmt.Sprintf(`pragma incremental_vacuum(%d)`, vacuumPages)); err != nil {
+			return err
 		}
 	}
-	return len(gone), nil
 }
 
 // sizeOf is a size as a person reads it.

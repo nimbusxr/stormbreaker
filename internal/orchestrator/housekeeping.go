@@ -49,6 +49,10 @@ func (o *Orchestrator) Serve(ctx context.Context) {
 	every(30*time.Second, "progress", o.sweepProgress)
 	// Closing is the last thing a run waits on, so look often; it is one indexed read.
 	every(250*time.Millisecond, "close", o.CloseSettled)
+	// An instance that comes back cleans up after the runs that closed without it, and a run that left
+	// nothing behind has no use for its identities (ADR 0030).
+	every(min(5*time.Second, o.cfg.Lease/3), "late cleanups", o.cleanUpLate)
+	every(time.Second, "footprints", o.dropFootprints)
 	every(time.Hour, "retention", func(ctx context.Context) error {
 		n, err := o.Prune(ctx)
 		if n > 0 {
@@ -175,12 +179,14 @@ func (o *Orchestrator) markLapsed(ctx context.Context) error {
 	}
 	type lapsed struct{ run, name, instance string }
 	find := func(q querier) ([]lapsed, error) {
-		rows, err := q.QueryContext(ctx, `select rd.run_id, rd.name, rd.instance from run_dispatchers rd
-			join runs r on r.id = rd.run_id
+		// From the unfinished runs, by their index: the store holds weeks of closed ones, and this looks
+		// several times a second.
+		rows, err := q.QueryContext(ctx, `select rd.run_id, rd.name, rd.instance from runs r indexed by runs_state
+			cross join run_dispatchers rd on rd.run_id = r.id
 			left join dispatchers d on d.name = rd.name and d.instance = rd.instance
-			where r.state != ? and rd.state not in (?, ?)
+			where r.state in (?, ?, ?, ?) and rd.state not in (?, ?)
 			and ((d.lease_expires_at is null and coalesce(r.restoring_since, 0) <= ?) or d.lease_expires_at <= ?)`,
-			protocol.StateClosed, protocol.InstanceCompleted, protocol.InstanceUnreachable, millis(o.now().Add(-o.cfg.Lease)), millis(o.now()))
+			protocol.StateOpened, protocol.StateTrafficComplete, protocol.StateSettled, protocol.StateCleanup, protocol.InstanceCompleted, protocol.InstanceUnreachable, millis(o.now().Add(-o.cfg.Lease)), millis(o.now()))
 		if err != nil {
 			return nil, err
 		}
@@ -201,11 +207,90 @@ func (o *Orchestrator) markLapsed(ctx context.Context) error {
 			return err
 		}
 		for _, l := range all {
-			if _, err := tx.ExecContext(ctx, `update run_dispatchers set state = ?, detail = ? where run_id = ? and name = ? and instance = ?`,
-				protocol.InstanceUnreachable, "its lease lapsed", l.run, l.name, l.instance); err != nil {
+			if _, err := tx.ExecContext(ctx, `update run_dispatchers set state = ?, detail = ?, gone_at = ? where run_id = ? and name = ? and instance = ?`,
+				protocol.InstanceUnreachable, "its lease lapsed", millis(o.now()), l.run, l.name, l.instance); err != nil {
 				return err
 			}
 			if err := o.logRun(ctx, tx, l.run, "orchestrator", l.name+"/"+l.instance+" stopped renewing its lease; it is unreachable"); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// cleanUpLate gives the instances that came back what runs left for them. One that is back while its
+// run is still cleaning up is waited for again. A run that closed without one opens its cleanup again
+// for it, for as long as it has its identities: it holds no group by then, so nothing waits on it. The
+// instances see a run in cleanup, as they always have (ADR 0030).
+func (o *Orchestrator) cleanUpLate(ctx context.Context) error {
+	if err := o.flushLeases(ctx); err != nil {
+		return err
+	}
+	type back struct {
+		run, name, instance string
+		closed              bool
+	}
+	find := func(q querier) ([]back, error) {
+		now := millis(o.now())
+		// An instance a restored run waits for has its rounds to run first (comeBack).
+		rows, err := q.QueryContext(ctx, `select rd.run_id, rd.name, rd.instance, r.closed from (
+				select id, 1 as closed from runs indexed by runs_left_behind where left_behind = 1 and state = ? and footprint_pruned = 0 and closed_at > ?
+				union all select id, 0 from runs indexed by runs_state where state = ? and restoring = ?) r
+			cross join run_dispatchers rd on rd.run_id = r.id
+			join dispatchers d on d.name = rd.name and d.instance = rd.instance
+			where (r.closed = 1 and rd.state != ? or r.closed = 0 and rd.state = ? and rd.awaited = 0)
+			and d.live_since > rd.gone_at and d.lease_expires_at > ? order by rd.run_id, rd.name, rd.instance`,
+			protocol.StateClosed, millis(o.now().Add(-o.cfg.FootprintRetention)), protocol.StateCleanup, restoringNot,
+			protocol.InstanceCompleted, protocol.InstanceUnreachable, now)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var all []back
+		for rows.Next() {
+			var b back
+			if err := rows.Scan(&b.run, &b.name, &b.instance, &b.closed); err != nil {
+				return nil, err
+			}
+			all = append(all, b)
+		}
+		return all, rows.Err()
+	}
+	return o.decideThenWrite(ctx, func(q querier) (bool, error) { all, err := find(q); return len(all) > 0, err }, func(tx *sql.Tx) error {
+		all, err := find(tx)
+		if err != nil {
+			return err
+		}
+		names, closed := map[string][]string{}, map[string]bool{}
+		for _, b := range all {
+			if _, err := tx.ExecContext(ctx, `update run_dispatchers set state = ?, detail = null, last_status = null, gone_at = null where run_id = ? and name = ? and instance = ?`,
+				protocol.InstanceAcknowledged, b.run, b.name, b.instance); err != nil {
+				return err
+			}
+			names[b.run] = append(names[b.run], b.name+"/"+b.instance)
+			closed[b.run] = b.closed
+		}
+		for id, who := range names {
+			text := strings.Join(who, ", ") + " " + plural(int64(len(who)), "is", "are") + " back"
+			if !closed[id] {
+				if err := o.logRun(ctx, tx, id, "orchestrator", text+"; the run waits for "+plural(int64(len(who)), "it", "them")+" to clean up"); err != nil {
+					return err
+				}
+				continue
+			}
+			r, err := o.runRow(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `update runs set state = ?, cleanup_at = ?, released = 1, unfinished = 0, left_behind = 0 where id = ?`,
+				protocol.StateCleanup, millis(o.now()), id); err != nil {
+				return err
+			}
+			if err := o.logRun(ctx, tx, id, "orchestrator", text+": the run's cleanup opens again for what it left behind"); err != nil {
+				return err
+			}
+			if _, err := o.appendEvent(ctx, tx, id, r.group, protocol.EventCleanupReady); err != nil {
 				return err
 			}
 		}
@@ -267,7 +352,7 @@ func (o *Orchestrator) closeUnfinished(ctx context.Context) error {
 				return err
 			}
 			o.recordsHeld.drop(id)
-			res, err := tx.ExecContext(ctx, `update runs set state = ?, closed_at = ?, unfinished = 1, released = 1, restoring = 0 where id = ? and state = ?`,
+			res, err := tx.ExecContext(ctx, `update runs set state = ?, closed_at = coalesce(closed_at, ?), unfinished = 1, released = 1, restoring = 0 where id = ? and state = ?`,
 				protocol.StateClosed, millis(o.now()), id, protocol.StateCleanup)
 			if err != nil {
 				return err
@@ -275,9 +360,16 @@ func (o *Orchestrator) closeUnfinished(ctx context.Context) error {
 			if n, _ := res.RowsAffected(); n == 0 {
 				return nil
 			}
+			if _, err := tx.ExecContext(ctx, `update run_dispatchers set gone_at = ? where run_id = ? and state != ?`, millis(o.now()), id, protocol.InstanceCompleted); err != nil {
+				return err
+			}
+			if _, err := o.settleFootprint(ctx, tx, id, true); err != nil {
+				return err
+			}
 			text := fmt.Sprintf("cleanup has run %s, the cleanup deadline: the run closes unfinished", o.cfg.CleanupDeadline)
 			if len(open) > 0 {
-				text += fmt.Sprintf(". Not completed: %s; what they claimed is not answered for, and stays in the footprint for %s", strings.Join(open, ", "), o.cfg.FootprintRetention)
+				text += fmt.Sprintf(". Not completed: %s; what %s claimed is not answered for%s", strings.Join(open, ", "),
+					plural(int64(len(open)), "it", "they"), o.keptFor(r.claims, plural(int64(len(open)), "it has started", "they have started")+" again and cleaned up"))
 			}
 			if len(missing) > 0 {
 				text += ". Never declared again: " + describeMissing(missing)

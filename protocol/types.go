@@ -187,7 +187,8 @@ type Run struct {
 	// Claims counts the identities claimed into the footprint as they were written: an instance
 	// that claims the same identities again, differently, counts them again.
 	Claims int64 `json:"claims"`
-	// CleanupAt is when it went to cleanup, and ClosedAt when it closed.
+	// CleanupAt is when it went to cleanup, and ClosedAt when it first closed: a run that left
+	// something behind goes back to cleanup if an instance that was gone comes back (ADR 0030).
 	CleanupAt *time.Time `json:"cleanupAt,omitempty"`
 	ClosedAt  *time.Time `json:"closedAt,omitempty"`
 	// Holds is whether the run holds its group's dispatchers: from its opening until it closes,

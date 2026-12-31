@@ -49,6 +49,9 @@ func orchestratorServeCmd(app *App) *cobra.Command {
 			if cfg.Token == "" && len(cfg.Principals) == 0 {
 				log.Warn("no token or principals are configured: anyone who can reach the orchestrator can use its API")
 			}
+			if cfg.RecordKey != "" && cfg.StoreLimit == 0 {
+				log.Warn("a record key is set, and no store limit: on a pod's own disk, set --store-limit below the disk's own limit, as the node evicts a pod that takes more")
+			}
 			return serveOrchestrator(cmd.Context(), app, addr, cfg, log)
 		},
 	}
@@ -63,7 +66,7 @@ func orchestratorServeCmd(app *App) *cobra.Command {
 	f.DurationVar(&cfg.Retention, "retention", envDuration("STORMBREAKER_RETENTION", 14*24*time.Hour), "how long closed runs are kept")
 	f.DurationVar(&cfg.CleanupHold, "cleanup-hold", envDuration("STORMBREAKER_CLEANUP_HOLD", 15*time.Minute), "how long a run in cleanup keeps holding its group's dispatchers before other runs may open beside it")
 	f.DurationVar(&cfg.CleanupDeadline, "cleanup-deadline", envDuration("STORMBREAKER_CLEANUP_DEADLINE", 24*time.Hour), "how long a run may stay in cleanup before it closes unfinished, naming the instances that never completed")
-	f.DurationVar(&cfg.FootprintRetention, "footprint-retention", envDuration("STORMBREAKER_FOOTPRINT_RETENTION", 72*time.Hour), "how long a closed run keeps its identities (at most --retention); its journal stays for --retention")
+	f.DurationVar(&cfg.FootprintRetention, "footprint-retention", envDuration("STORMBREAKER_FOOTPRINT_RETENTION", 72*time.Hour), "how long a run that closed with something left behind keeps its identities, unless a dispatcher that comes back cleans up first (at most --retention); a run that left nothing drops them as it closes, and its journal stays for --retention")
 	reserve, limit := sizeFlag{n: 1 << 30}, sizeFlag{}
 	reserved := false
 	if v := env("STORMBREAKER_DISK_RESERVE", ""); v != "" {

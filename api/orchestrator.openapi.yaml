@@ -560,6 +560,10 @@ paths:
         dispatcher, store and locator narrow the walk to the reports a hook derives from
         (ADR 0024): only those are read and sent. Until still bounds the whole footprint, so
         a walk narrowed or not ends at the same report.
+
+        A run that left nothing behind drops its identities as it closes, and one that left
+        something drops them after the footprint retention, or once an instance that came
+        back has cleaned up. From then on this answers 410 (ADR 0030).
       parameters:
         - name: after
           in: query
@@ -610,7 +614,9 @@ paths:
       tags: [footprint]
       operationId: claims
       summary: Read a run's footprint, settled.
-      description: Who claims what, after supersession. Only for runs small enough to hold; read large ones a page at a time.
+      description: >-
+        Who claims what, after supersession. Only for runs small enough to hold; read large ones a page
+        at a time. 410 once the run has dropped its identities, as for its pages.
       responses:
         "200":
           description: The claims, in the order they were first made.
@@ -1045,7 +1051,12 @@ components:
           format: int64
           description: The identities claimed into the footprint, counted as they were written.
         cleanupAt: {type: string, format: date-time, description: When it went to cleanup.}
-        closedAt: {type: string, format: date-time, description: When it closed.}
+        closedAt:
+          type: string
+          format: date-time
+          description: >-
+            When it first closed. A run that left something behind goes back to cleanup if an instance
+            that was gone comes back, and keeps this time (ADR 0030).
         holds:
           type: boolean
           description: >-

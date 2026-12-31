@@ -7,7 +7,7 @@ Stormbreaker is in beta. These are the open problems, roughly in order.
 
 ## Cleanup that holds when something fails
 
-- **What a closed run left, in its view.** A run's view names each unreachable instance, and a run closed at the cleanup deadline is marked `unfinished`. A run that closes with unreachable instances is not marked: its view should say so and count the claims never answered for, so that an abandoned run, which has no suite to fail, can be alerted on.
+- **What a closed run left, in its view.** A run's view names each unreachable instance, and a run closed at the cleanup deadline is marked `unfinished`. A run that closes with unreachable instances, and is cleaned up if they come back, is not marked: its view should say so and count the claims never answered for, so that an abandoned run, which has no suite to fail, can be alerted on.
 - **Draining before settled.** The suite can wait for a consumer group to catch up, but publishing `settled` only once drain conditions hold is still to come. Until then, a consumer down longer than its dispatcher's grace can write records after cleanup.
 
 ## Operating it

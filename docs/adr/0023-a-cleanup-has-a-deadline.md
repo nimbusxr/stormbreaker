@@ -1,6 +1,6 @@
 # 0023: A cleanup has a deadline
 
-- Status: Accepted
+- Status: Accepted, amended by [0030](0030-a-run-keeps-its-identities-only-while-something-needs-them.md): an instance that comes back opens an unfinished run's cleanup again
 - Date: 2026-11-01
 
 ## Context

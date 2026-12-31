@@ -41,3 +41,4 @@ Stormbreaker records its significant decisions as ADRs in [`docs/adr`](https://g
 | [0027](https://github.com/nimbusxr/stormbreaker/blob/main/docs/adr/0027-a-run-as-it-goes.md) | A run as it goes |
 | [0028](https://github.com/nimbusxr/stormbreaker/blob/main/docs/adr/0028-the-docs-site-on-s3-and-cloudfront.md) | The docs site on S3 and CloudFront |
 | [0029](https://github.com/nimbusxr/stormbreaker/blob/main/docs/adr/0029-runs-outlive-the-orchestrators-storage.md) | Runs outlive the orchestrator's storage |
+| [0030](https://github.com/nimbusxr/stormbreaker/blob/main/docs/adr/0030-a-run-keeps-its-identities-only-while-something-needs-them.md) | A run keeps its identities only while something needs them |

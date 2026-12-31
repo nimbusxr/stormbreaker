@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -248,5 +249,118 @@ func TestADispatcherThatComesBackLateStillCleansUp(t *testing.T) {
 	if left := w.left(); len(left) != 0 || run.Unfinished {
 		j, _ := lab.Client.Journal(lab.Ctx, r.ID())
 		t.Errorf("%d records are left (%s, ...), and the run is unfinished: %t\n%s", len(left), strings.Join(left[:min(3, len(left))], ", "), run.Unfinished, j)
+	}
+}
+
+// A run closes without a dispatcher that is away, and is cleaned up once it is back.
+func TestADispatcherBackAfterTheRunClosedCleansUp(t *testing.T) {
+	t.Parallel()
+	lab := labtest.New(t, func(c *orchestrator.Config) { c.Lease = 3 * time.Second })
+	groups := []string{"delivery"}
+	w := &world{stores: map[string]map[string]bool{"parcels-db": {}, "tracking-db": {}}}
+	w.reach = func(string) {}
+	tracking := w.team("tracking", "parcels", "tracking-db", func(id string) string { return "TRK-" + id })
+	stopTracking := lab.Start("tracking", "shared", groups, tracking)
+	lab.Start("parcels", "east", groups, w.team("parcels", protocol.Suite, "parcels-db", func(id string) string { return id }))
+	st := suiteWith(t, Config{URL: lab.URL, Token: labtest.Token, Readiness: "20s", Fixtures: fixturesOf(t, 200)})
+	settings, err := load(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.heartbeat = 100 * time.Millisecond
+	sc := scenario(st, &sink{}, "@stormbreaker-group/delivery", "@stormbreaker-requires/tracking,parcels")
+	if err := hook(t, "stormbreaker.run.open")(sc); err != nil {
+		t.Fatal(err)
+	}
+	r, _ := Current(sc)
+	parcelsOf, err := r.Bind(sc.Context(), "parcels", "parcels", "/parcels")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Ready(sc.Context()); err != nil {
+		t.Fatal(err)
+	}
+	send(t, w, parcelsOf)
+	stopTracking()
+	sc.SetStatus("passed")
+	if err := sc.Close(); err == nil || !strings.Contains(err.Error(), "tracking/shared unreachable") {
+		t.Errorf("closing with a dispatcher away: %v", err)
+	}
+	run, err := lab.Client.Run(lab.Ctx, r.ID())
+	if err != nil || run.State != protocol.StateClosed || len(w.left()) != 200 {
+		t.Fatalf("with tracking away, %d records are left and the run is %+v, %v", len(w.left()), run, err)
+	}
+
+	lab.Start("tracking", "shared", groups, tracking)
+	lab.Within(time.Minute, "tracking to clean up and the run to close again", func() bool {
+		run, err = lab.Client.Run(lab.Ctx, r.ID())
+		return err == nil && run.Done() && len(w.left()) == 0
+	})
+	// Nothing is left, so its identities have no more use.
+	for _, err := range lab.Client.Footprint(lab.Ctx, r.ID(), protocol.FootprintFilter{}) {
+		if protocol.StatusOf(err) != http.StatusGone {
+			t.Errorf("reading its identities: %v", err)
+		}
+		break
+	}
+}
+
+// The same after the storage was lost too: what the dispatcher declared went with it, so it declares
+// that again before it cleans up, however long ago the run closed.
+func TestADispatcherBackAfterARestoredRunClosedCleansUp(t *testing.T) {
+	t.Parallel()
+	lab := labtest.New(t, recordKey, func(c *orchestrator.Config) {
+		c.ReadinessTimeout, c.CleanupHold, c.CleanupDeadline = time.Second, time.Second, 6*time.Second
+	})
+	groups := []string{"delivery"}
+	w := &world{stores: map[string]map[string]bool{"parcels-db": {}, "tracking-db": {}}}
+	w.reach = func(string) {}
+	tracking := w.team("tracking", "parcels", "tracking-db", func(id string) string { return "TRK-" + id })
+	stopTracking := lab.Start("tracking", "shared", groups, tracking)
+	lab.Start("parcels", "east", groups, w.team("parcels", protocol.Suite, "parcels-db", func(id string) string { return id }))
+	st := suiteWith(t, Config{Token: labtest.Token, Readiness: "20s", Fixtures: fixturesOf(t, 200), Records: t.TempDir()})
+	front := lab.Front()
+	settings, err := load(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.url, settings.heartbeat = front.URL, 100*time.Millisecond
+	sc := scenario(st, &sink{}, "@stormbreaker-group/delivery", "@stormbreaker-requires/tracking,parcels")
+	if err := hook(t, "stormbreaker.run.open")(sc); err != nil {
+		t.Fatal(err)
+	}
+	r, _ := Current(sc)
+	parcelsOf, err := r.Bind(sc.Context(), "parcels", "parcels", "/parcels")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Ready(sc.Context()); err != nil {
+		t.Fatal(err)
+	}
+	send(t, w, parcelsOf)
+	r.stop()
+	r.beats.Wait()
+	front.Cut()
+	stopTracking()
+	lab.Down()
+	lab.Lose()
+	lab.Up()
+
+	var run *protocol.Run
+	lab.Within(time.Minute, "the run to close without tracking", func() bool {
+		run, err = lab.Client.Run(lab.Ctx, r.ID())
+		return err == nil && run.State == protocol.StateClosed
+	})
+	if !run.Unfinished || len(w.left()) != 200 {
+		t.Fatalf("with tracking away, %d records are left and the run is %+v", len(w.left()), run)
+	}
+	lab.Start("tracking", "shared", groups, tracking)
+	lab.Within(time.Minute, "tracking to clean up and the run to close again", func() bool {
+		run, err = lab.Client.Run(lab.Ctx, r.ID())
+		return err == nil && run.State == protocol.StateClosed && !run.Unfinished
+	})
+	if left := w.left(); len(left) != 0 {
+		j, _ := lab.Client.Journal(lab.Ctx, r.ID())
+		t.Errorf("the run closed clean with %d records left (%s, ...)\n%s", len(left), strings.Join(left[:min(3, len(left))], ", "), j)
 	}
 }
