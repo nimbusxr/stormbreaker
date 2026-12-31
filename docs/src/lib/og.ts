@@ -106,7 +106,7 @@ export async function card(): Promise<Uint8Array> {
 	// Once a process: a dev server's reload of this module finds it done already.
 	const memo = globalThis as { sbResvg?: Promise<void> };
 	await (memo.sbResvg ??= readFile(require.resolve('@resvg/resvg-wasm/index_bg.wasm')).then((wasm) => initWasm(wasm)));
-	const font = (file: string) => readFile(require.resolve(`@fontsource/${file}-normal.woff`));
+	const font = (file: string) => readFile(require.resolve(`@fontsource/${file}-normal.woff2`));
 	const fonts = [
 		{ name: 'Inter', data: await font('inter/files/inter-latin-400'), weight: 400, style: 'normal' },
 		{ name: 'Inter', data: await font('inter/files/inter-latin-600'), weight: 600, style: 'normal' },

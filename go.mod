@@ -11,7 +11,7 @@ require (
 	github.com/spf13/cobra v1.10.2
 	github.com/twmb/franz-go v1.22.5
 	github.com/twmb/franz-go/pkg/kadm v1.20.1
-	github.com/twmb/franz-go/pkg/kfake v0.0.0-20261022190701-123ec885bc97
+	github.com/twmb/franz-go/pkg/kfake v0.0.0-20261230042621-4e72c09958f5
 	github.com/twmb/franz-go/pkg/sr v1.10.0
 	modernc.org/sqlite v1.64.0
 )

@@ -71,7 +71,7 @@ jobs:
           permission-pull-requests: write
           permission-issues: write
       - if: steps.mode.outputs.dry-run == 'false'
-        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         id: rp
         with:
           token: ${{ steps.app.outputs.token }}
@@ -85,7 +85,7 @@ jobs:
         with:
           persist-credentials: false
       - if: steps.mode.outputs.dry-run == 'true'
-        uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+        uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7 # v5.8.0
         with:
           install_args: "node"
           cache: false # this job also publishes
@@ -156,7 +156,7 @@ jobs:
           repositories: homebrew-tap
           permission-contents: write
       # No cache in a job that publishes: a restored cache could feed the release.
-      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+      - uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7 # v5.8.0
         with:
           install_args: "go goreleaser"
           cache: false
@@ -202,7 +202,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+      - uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7 # v5.8.0
         with:
           install_args: "go goreleaser"
           # Tools are cached from main only: pull requests read them.
