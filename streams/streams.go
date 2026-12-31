@@ -17,6 +17,7 @@
 package streams
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
@@ -29,6 +30,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -174,6 +176,7 @@ type Stream struct {
 	def    *Definition
 	lib    *fixtures.Library
 	opts   Options
+	window string // opts.Window as the fixtures read it
 	shapes []shape
 	total  int
 }
@@ -203,7 +206,7 @@ func OpenWith(def *Definition, lib *fixtures.Library, opts Options) (*Stream, er
 	if err := def.validate(); err != nil {
 		return nil, err
 	}
-	s := &Stream{def: def, lib: lib, opts: opts}
+	s := &Stream{def: def, lib: lib, opts: opts, window: opts.Window.UTC().Format(time.RFC3339Nano)}
 	for _, e := range def.Mix {
 		sh := shape{entry: e}
 		for _, ref := range e.Messages() {
@@ -290,6 +293,13 @@ func (s *Stream) Records() int64 {
 	return int64(math.Round(float64(s.def.Count) * sum / float64(s.total)))
 }
 
+// KeysFor is how many keys generate about records records, and at least one: what to give Chunks for
+// chunks of that many.
+func (s *Stream) KeysFor(records int) int {
+	perKey := float64(s.Records()) / float64(max(s.def.Count, 1))
+	return max(int(float64(records)/max(perKey, 1)), 1)
+}
+
 // All generates every record of the stream, in order.
 func (s *Stream) All() iter.Seq2[*Record, error] { return s.Range(0, s.def.Count) }
 
@@ -318,16 +328,101 @@ func (s *Stream) Range(from, to int64) iter.Seq2[*Record, error] {
 	}
 }
 
+// Chunks generates the whole stream, in order, a chunk of keys at a time, on workers goroutines at
+// once (as many as there are CPUs if workers is 0; those with nothing to do wait): each makes what a
+// record is sent as, and a chunk holds its keys' whole. It keeps a few chunks ready ahead of what is
+// taken, and stops when the iteration does, or ctx ends. Together, the chunks are exactly what All
+// generates.
+func Chunks[T any](ctx context.Context, s *Stream, keys, workers int, each func(*Record) (T, error)) iter.Seq2[[]T, error] {
+	return func(yield func([]T, error) bool) {
+		keys := max(keys, 1)
+		workers := workers
+		if workers <= 0 {
+			workers = runtime.GOMAXPROCS(0)
+		}
+		type chunk struct {
+			items []T
+			err   error
+		}
+		type job struct {
+			from int64
+			out  chan chunk
+		}
+		ctx, cancel := context.WithCancel(ctx)
+		var wg sync.WaitGroup
+		defer func() {
+			cancel()
+			wg.Wait()
+		}()
+		jobs := make(chan job)
+		// The order chunks are taken in, whenever each is finished.
+		order := make(chan chan chunk, workers*2)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer close(jobs)
+			defer close(order)
+			for from := int64(0); from < s.def.Count; from += int64(keys) {
+				out := make(chan chunk, 1)
+				select {
+				case order <- out:
+				case <-ctx.Done():
+					return
+				}
+				select {
+				case jobs <- job{from, out}:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for j := range jobs {
+					c := chunk{items: make([]T, 0, keys)}
+					for rec, err := range s.Range(j.from, j.from+int64(keys)) {
+						var item T
+						if err == nil {
+							item, err = each(rec)
+						}
+						if err != nil {
+							c.err = err
+							break
+						}
+						c.items = append(c.items, item)
+					}
+					j.out <- c
+				}
+			}()
+		}
+		for out := range order {
+			select {
+			case c := <-out:
+				if c.err != nil {
+					yield(nil, c.err)
+					return
+				}
+				if !yield(c.items, nil) {
+					return
+				}
+			case <-ctx.Done():
+				yield(nil, ctx.Err())
+				return
+			}
+		}
+	}
+}
+
 func (s *Stream) record(key int64, pos int, f *fixtures.Fixture, e MixEntry, generated map[string]*fixtures.Tree) (*Record, error) {
 	// The discriminator leaves the stream's name out, so streams generated for the same run
 	// agree message for message; it has the position, so a key's messages get values of their
 	// own unless one references another.
+	k, p := strconv.FormatInt(key, 10), strconv.Itoa(pos)
 	scope := fixtures.InstanceScope{
-		Discriminator: fmt.Sprintf("%s|%s|%d|%d", s.opts.Seed, s.opts.Run, key, pos),
-		Attributes: map[string]string{
-			"run.id": s.opts.Run, "run.key": fmt.Sprint(key), "run.position": fmt.Sprint(pos),
-			"run.window": s.opts.Window.UTC().Format(time.RFC3339Nano),
-		},
+		Discriminator: s.opts.Seed + "|" + s.opts.Run + "|" + k + "|" + p,
+		Attributes:    map[string]string{"run.id": s.opts.Run, "run.key": k, "run.position": p, "run.window": s.window},
 	}
 	x, err := s.lib.Instance(f, fixtures.Input{
 		Scope: scope, Overrides: e.Set,

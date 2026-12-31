@@ -1,0 +1,7 @@
+# Delivery notices, as JSON with a JSON Schema.
+count: 500
+mix:
+  - fixture: delivery-notice#sms
+    weight: 4
+  - fixture: delivery-notice#email
+    weight: 1

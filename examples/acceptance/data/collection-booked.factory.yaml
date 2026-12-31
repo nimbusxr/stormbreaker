@@ -1,0 +1,8 @@
+# A collection a customer books, a Protobuf event: its records publish as Protobuf, with the Schema
+# Registry, in the Confluent wire format.
+factory:
+  family: protobuf
+  schema: collection-booked.proto#example.parcels.CollectionBooked
+identity:
+  - path: collectionId
+    format: uuid-name-based

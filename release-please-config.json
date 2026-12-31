@@ -12,7 +12,12 @@
       "exclude-paths": [
         "docs"
       ],
-      "changelog-path": "CHANGELOG.md"
+      "changelog-path": "CHANGELOG.md",
+      "extra-files": [
+        {"type": "generic", "path": "docs/src/content/docs/guides/install.md"},
+        {"type": "generic", "path": "docs/src/content/docs/guides/write-a-pack.md"},
+        {"type": "generic", "path": "docs/src/content/docs/tutorials/first-run.md"}
+      ]
     }
   }
 }

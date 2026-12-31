@@ -224,3 +224,21 @@ func TestChecksNeedARun(t *testing.T) {
 		t.Error("an unknown property was accepted")
 	}
 }
+
+// axx expands a step's table once, before the step runs (its ADR 0023).
+func TestAServicesTableIsNotExpandedAgain(t *testing.T) {
+	suite := core.NewSuite(core.SuiteOptions{Interpolate: func(string) string { return "expanded again" }})
+	sc := core.NewScenario(context.Background(), core.ScenarioInfo{}, suite, nopSink{})
+	if err := step(t, "stormbreaker.prometheus.service").Run(sc, core.Args{List: []core.Arg{{Value: "m", Raw: "m", Present: true}}, Table: &core.Table{Rows: [][]string{
+		{"url", "http://${sys:host}:9090"},
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := stateKey.Of(sc).services.Get("m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(svc.Sources) != 1 || svc.Sources[0][0] != "http://${sys:host}:9090" {
+		t.Errorf("the service asks %v, not what its table says", svc.Sources)
+	}
+}

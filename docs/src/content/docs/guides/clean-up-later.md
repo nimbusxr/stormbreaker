@@ -37,7 +37,7 @@ A `clean-by` entry is a promise to keep: by that date, the identities it names a
 
 ## Recompute what a run created
 
-A run's streams are recorded on it, with their seeds. Their records are a pure function of the definition, the seed and the run, so the identities can be generated again at any time, from the same definitions:
+A run's streams are recorded on it, with their seeds. Their records are a pure function of the definition, the seed and the run, so the identities can be generated again at any time, from the same definitions, with the [`stormbreaker` command](/guides/install/#the-command):
 
 ```sh
 stormbreaker streams ids parcels --root data --run <run id>

@@ -33,12 +33,12 @@ while ! $all && ! $none && IFS= read -r f; do
   # of their own.
   case "$f" in
     examples/*) ;;
-    cmd/* | internal/* | protocol/* | dispatcher/* | streams/* | packs/* | api/* | testdata/* | build/* | scripts/* | \
+    cmd/* | internal/* | protocol/* | dispatcher/* | arrival/* | slo/* | streams/* | packs/* | api/* | testdata/* | build/* | scripts/* | \
       go.mod | go.sum | .mise.toml | .golangci.yml | .goreleaser.yaml | *.go)
       go=true ;;
   esac
   case "$f" in
-    examples/* | cmd/* | internal/* | protocol/* | dispatcher/* | streams/* | packs/* | api/* | go.mod | go.sum | .mise.toml)
+    examples/* | cmd/* | internal/* | protocol/* | dispatcher/* | arrival/* | slo/* | streams/* | packs/* | api/* | go.mod | go.sum | .mise.toml)
       examples=true ;;
   esac
   case "$f" in

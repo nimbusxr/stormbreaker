@@ -3,7 +3,7 @@ title: Open a run
 description: Tag a scenario to open a run for a group, name the dispatchers its readiness gate waits for, and let the run go through cleanup when it ends.
 ---
 
-A run is one scenario's coordinated test. You tag the scenario and stormbreaker-core does the rest:
+A run is one scenario's coordinated test. You tag the scenario and stormbreaker-core ([install it](/guides/install/#the-packs)) does the rest:
 
 1. It opens the run before the first step.
 2. It holds the traffic at the run's readiness gate.

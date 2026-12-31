@@ -3,6 +3,8 @@ title: Command line
 description: "The stormbreaker command: the orchestrator, a dispatcher with no hooks, groups, and streams."
 ---
 
+[Install the command](/guides/install/#the-command) with Homebrew, an install script or a GitHub Action.
+
 | Command | What it does |
 |---|---|
 | `stormbreaker orchestrator serve` | serves the orchestrator's API and sends its notifications, and prints its URL ([settings](/guides/deploy-the-orchestrator/#settings)) |

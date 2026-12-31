@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nimbusxr/axx/core"
+	"github.com/nimbusxr/axx/packs/rest"
 
 	"github.com/nimbusxr/stormbreaker/internal/dispatcher"
 	"github.com/nimbusxr/stormbreaker/internal/labtest"
@@ -255,6 +256,109 @@ func TestTheGateHoldsBackOnlyTrafficSteps(t *testing.T) {
 	}
 	if observed != 3 {
 		t.Errorf("observers ran %d times before 3 traffic steps", observed)
+	}
+
+	// Any pack's When acts on the system, and so does an And under it; a Then only looks.
+	for _, st := range []struct {
+		keyword, def string
+		held         bool
+	}{
+		{"Given", "grpc.service", false},
+		{"And", "graphql.variables", false},
+		{"When", "grpc.call", true},
+		{"And", "acme.anything", true},
+		{"When", "stormbreaker.run.traffic-complete", false},
+		{"Then", "grpc.reply.field", false},
+		{"But", "grpc.reply.status", false},
+	} {
+		sc.SetStep(&core.StepInfo{Keyword: st.keyword, Text: "a step", Definition: st.def})
+		if err := gate(sc); core.IsAssertion(err) != st.held {
+			t.Errorf("%s %s: held is not %v: %v", st.keyword, st.def, st.held, err)
+		}
+	}
+}
+
+func TestTheRunCreatesAnIdentityByItsValue(t *testing.T) {
+	lab := labtest.New(t)
+	lab.Start("claims", "shared", []string{"delivery"}, dispatcher.Hooks{})
+	sc := scenario(suite(t, lab.URL), &sink{}, "@stormbreaker-group/delivery", "@stormbreaker-requires/claims")
+	if err := hook(t, "stormbreaker.run.open")(sc); err != nil {
+		t.Fatal(err)
+	}
+	creates := func(id string) error {
+		var a core.Args
+		for _, v := range []string{id, "claims", "$.id"} {
+			a.List = append(a.List, core.Arg{Value: v, Raw: v, Present: true})
+		}
+		for _, st := range Pack().Manifest().Steps {
+			if st.ID == "stormbreaker.run.creates" {
+				return st.Run(sc, a)
+			}
+		}
+		t.Fatal("no such step")
+		return nil
+	}
+	for _, id := range []string{"CLM-1", "CLM 2/b", "CLM-1"} {
+		if err := creates(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := creates(" "); !core.IsAssertion(err) {
+		t.Errorf("an empty identity: %v", err)
+	}
+	run, _ := Current(sc)
+	var got []string
+	for c, err := range lab.Client.Footprint(lab.Ctx, run.ID(), protocol.FootprintFilter{}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, c.Store+" "+c.Locator+" "+c.Identity)
+	}
+	if want := []string{"claims $.id CLM-1", "claims $.id CLM 2/b"}; !slices.Equal(got, want) {
+		t.Errorf("the footprint: %v, want %v", got, want)
+	}
+}
+
+func TestAWriteNobodyDeclaredIsWarnedAbout(t *testing.T) {
+	for name, tc := range map[string]struct {
+		method, def string
+		declared    bool
+		warnings    int
+	}{
+		"a post":                      {http.MethodPost, "rest.execute", false, 1},
+		"a post whose id is declared": {http.MethodPost, "rest.execute", true, 0},
+		"a get creates nothing":       {http.MethodGet, "rest.execute", false, 0},
+		"an event":                    {"", "kafka.event.publish", false, 1},
+		"an event with its id":        {"", "kafka.event.publish.schema", true, 0},
+		"a step that is neither":      {"", "grpc.call", false, 0},
+	} {
+		sk := &sink{}
+		sc := scenario(core.NewSuite(core.SuiteOptions{}), sk)
+		if tc.method != "" {
+			svc := &rest.Service{Name: "parcels", URL: "http://parcels.test"}
+			if err := rest.Context(sc).AddService(svc); err != nil {
+				t.Fatal(name, err)
+			}
+			svc.AddRequest(tc.method, "/parcels")
+		}
+		run := &Run{sc: sc}
+		runKey.Of(sc).run = run
+		for line := range 2 {
+			sc.SetStep(&core.StepInfo{Keyword: "When", Text: "it is sent", Line: 12 + line, Definition: tc.def})
+			if err := hook(t, "stormbreaker.run.gate")(sc); err != nil {
+				t.Fatal(name, err)
+			}
+		}
+		if len(sk.logs) != 0 {
+			t.Errorf("%s: warned before the scenario ended, when a response can still hold the identity: %q", name, sk.logs)
+		}
+		if tc.declared {
+			run.observed = map[string]bool{"PCL-1": true}
+		}
+		run.warnUndeclared()
+		if len(sk.logs) != tc.warnings || tc.warnings > 0 && !strings.HasPrefix(sk.logs[0], "warning: line 12 sends") {
+			t.Errorf("%s: want %d warnings: %q", name, tc.warnings, sk.logs)
+		}
 	}
 }
 

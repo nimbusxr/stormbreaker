@@ -1,0 +1,20 @@
+syntax = "proto3";
+
+package example.parcels;
+
+enum Slot {
+  SLOT_UNSPECIFIED = 0;
+  MORNING = 1;
+  AFTERNOON = 2;
+}
+
+message CollectionBooked {
+  string collection_id = 1;
+  string depot = 2;
+  Slot slot = 3;
+  int64 weight_grams = 4;
+}
+
+message CollectionCancelled {
+  string collection_id = 1;
+}

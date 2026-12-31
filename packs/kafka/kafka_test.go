@@ -1,11 +1,17 @@
 package sbkafka
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +23,8 @@ import (
 	"github.com/nimbusxr/stormbreaker/internal/dispatcher"
 	"github.com/nimbusxr/stormbreaker/internal/labtest"
 	sbcore "github.com/nimbusxr/stormbreaker/packs/core"
+	"github.com/nimbusxr/stormbreaker/protocol"
+	"github.com/nimbusxr/stormbreaker/streams"
 )
 
 type sink struct {
@@ -158,6 +166,155 @@ func TestAStreamIsDeclaredThenPublishedAsWholeRecords(t *testing.T) {
 	}
 	if view := string(sk.attachments["stormbreaker-kafka client view: parcel-events"]); !strings.Contains(view, `"sent": 12`) {
 		t.Errorf("client view:\n%s", view)
+	}
+}
+
+// Records are encoded on every core, and a registry may refuse a schema that is being registered
+// already: the first record registers it alone, and the others wait for that.
+func TestASchemaIsRegisteredOnce(t *testing.T) {
+	var asked atomic.Int64
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.schemaregistry.v1+json")
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `{"error_code": 40401, "message": "no such thing"}`)
+			return
+		}
+		if asked.Add(1) > 1 {
+			w.WriteHeader(http.StatusConflict)
+			fmt.Fprint(w, `{"error_code": 409, "message": "it exists already"}`)
+			return
+		}
+		time.Sleep(50 * time.Millisecond) // time enough for every core to ask
+		fmt.Fprint(w, `{"id": 7}`)
+	}))
+	defer registry.Close()
+	suite := core.NewSuite(core.SuiteOptions{Interpolate: func(s string) string { return s }, ResolvePath: func(p string) (string, error) { return p, nil }})
+	sc := core.NewScenario(context.Background(), core.ScenarioInfo{Name: "events"}, suite, &sink{})
+	svc := &kafka.Service{Name: "events", Brokers: "localhost:1"}
+	if err := kafka.Context(sc).AddService(svc); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range kafka.Pack().Manifest().Steps {
+		if s.ID == "kafka.client.props" {
+			a := args("depot-scans", nil)
+			a.Table = &core.Table{Rows: [][]string{
+				{"producer.value.serializer", "io.confluent.kafka.serializers.KafkaAvroSerializer"},
+				{"producer.schema.registry.url", registry.URL},
+			}}
+			if err := s.Run(sc, a); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	ser, err := svc.Serializer(sc, "depot-scans")
+	if err != nil {
+		t.Fatal(err)
+	}
+	def, err := streams.Parse("scans", []byte("count: 400\nmix: [{fixture: depot-scan#sorted, weight: 1}]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := streams.Open(def, "testdata/root", streams.Options{Seed: "seed", Run: "run", Window: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc := newEncoder(context.Background(), &binding{topic: "depot-scans"}, ser, "testdata/root")
+	n := 0
+	for chunk, err := range streams.Chunks(context.Background(), stream, 1, 16, func(rec *streams.Record) (*kgo.Record, error) {
+		return enc.record(context.Background(), rec)
+	}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range chunk {
+			if !bytes.HasPrefix(r.Value, []byte{0, 0, 0, 0, 7}) {
+				t.Fatalf("record %d is not framed with the schema's id: % x", n, r.Value[:5])
+			}
+			n++
+		}
+	}
+	if n != 400 || asked.Load() != 1 {
+		t.Errorf("%d records, and the registry was asked %d times", n, asked.Load())
+	}
+}
+
+func TestHandWrittenEventsAreDeclaredBeforeTheyAreSent(t *testing.T) {
+	lab := labtest.New(t)
+	lab.Start("parcels", "east", []string{"delivery"}, dispatcher.Hooks{})
+	cfg, _ := json.Marshal(sbcore.Config{URL: lab.URL, Token: labtest.Token})
+	suite := core.NewSuite(core.SuiteOptions{PackConfig: map[string]json.RawMessage{sbcore.Name: cfg}, Interpolate: func(s string) string { return s }})
+	sc := core.NewScenario(context.Background(), core.ScenarioInfo{Name: "events", Tags: []string{"@stormbreaker-group/delivery"}}, suite, &sink{})
+	hooks := func(phase core.Phase) {
+		t.Helper()
+		for _, h := range sbcore.Pack().Manifest().Hooks {
+			if h.Phase == phase {
+				if err := h.Run(sc); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	hooks(core.BeforeScenario)
+	defer func() {
+		sc.SetStatus("passed")
+		if err := sc.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	svc := &kafka.Service{Name: "events", Brokers: "localhost:1"}
+	if err := kafka.Context(sc).AddService(svc); err != nil {
+		t.Fatal(err)
+	}
+	// axx's own steps draft the events, as a feature's would.
+	axx := func(id string, a core.Args) {
+		t.Helper()
+		for _, s := range kafka.Pack().Manifest().Steps {
+			if s.ID == id {
+				if err := s.Run(sc, a); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+		}
+		t.Fatalf("axx has no step %s", id)
+	}
+	draft := func(payload, trace string) {
+		t.Helper()
+		axx("kafka.event", args(nil, "depot-scans", nil))
+		tc, _ := svc.Topic("depot-scans")
+		events := tc.Events()
+		ev := events[len(events)-1]
+		ev.Payload, ev.Headers = payload, []kafka.Header{{Key: "trace-id", Value: &trace}, {Key: "empty"}}
+	}
+	axx("kafka.client", args("depot-scans"))
+	draft(`{"scanId":"SCN-1","parcels":[{"reference":"PCL-1"},{"reference":"PCL-2"}]}`, "tr-1")
+	if err := step(t, "stormbreaker.kafka.identified.payload")(sc, args("depot-scans", "$.scanId,parcels[*].reference")); err != nil {
+		t.Fatal(err)
+	}
+	if err := step(t, "stormbreaker.kafka.identified.header")(sc, args("depot-scans", "trace-id")); err != nil {
+		t.Fatal(err)
+	}
+	// What is drafted after the steps is declared before the next event is sent, and only what is new.
+	draft(`{"scanId":"SCN-2"}`, "tr-2")
+	sc.SetStep(&core.StepInfo{Keyword: "When", Definition: "kafka.event.publish"})
+	hooks(core.BeforeStep)
+	r, _ := sbcore.Current(sc)
+	var got []string
+	for c, err := range lab.Client.Footprint(lab.Ctx, r.ID(), protocol.FootprintFilter{}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, c.Store+" "+c.Locator+"="+c.Identity)
+	}
+	want := []string{
+		"depot-scans payload:$.scanId=SCN-1", "depot-scans payload:parcels[*].reference=PCL-1", "depot-scans payload:parcels[*].reference=PCL-2",
+		"depot-scans header:trace-id=tr-1", "depot-scans payload:$.scanId=SCN-2", "depot-scans header:trace-id=tr-2",
+	}
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("the footprint: %v, want %v", got, want)
 	}
 }
 

@@ -1,8 +1,7 @@
 // Package sbkafka is the stormbreaker-kafka pack: load through a topic. A stream's records become
 // whole Kafka records (key, value, headers), published at a declared arrival rate through a Kafka
-// service axx's kafka pack declared, serialized as its publish steps serialize events: Avro with
-// its Schema Registry when the record's factory is Avro, text otherwise. Events drafted by hand
-// can join a run too: their identities are declared before they are published.
+// service axx's kafka pack declared, serialized as its publish steps serialize events: Avro,
+// Protobuf or JSON Schema with its Schema Registry, or text. Events drafted by hand can join a run too: their identities are declared before they are published.
 package sbkafka
 
 import (
@@ -10,10 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -35,7 +31,7 @@ const Name = "stormbreaker-kafka"
 // Config is the pack's section of axx.yaml.
 type Config struct {
 	// MaxInFlight is how many events may be in flight before the publish stops, failing: the
-	// cluster is not keeping up (default 50,000).
+	// cluster is not keeping up (default a second's events, and at least 50,000).
 	MaxInFlight int64 `json:"maxInFlight"`
 	// MaxDrift is how late events may leave their due time, for five seconds in a row, before the
 	// publish stops, failing: the driver is not keeping up (default 1s; "off" turns it off).
@@ -73,7 +69,7 @@ var configSchema = json.RawMessage(`{
   "type": "object",
   "description": "How stormbreaker-kafka publishes its load.",
   "properties": {
-    "maxInFlight": {"type": "integer", "description": "How many events may be in flight before the publish stops, failing because the cluster is not keeping up (default 50000)."},
+    "maxInFlight": {"type": "integer", "description": "How many events may be in flight before the publish stops, failing because the cluster is not keeping up (default a second's events, and at least 50000)."},
     "maxDrift": {"type": "string", "description": "How late events may leave their due time, for five seconds in a row, before the publish stops, failing because the driver is not keeping up (default 1s; off turns it off)."}
   },
   "additionalProperties": false
@@ -132,7 +128,8 @@ func (pack) Manifest() core.Manifest {
 		Name: Name, Namespace: Name, Requires: []string{"kafka"}, ConfigSchema: configSchema,
 		Doc: "Load through a topic: a stream's records become whole Kafka records (key, value, headers), published at a " +
 			"declared arrival rate through a Kafka service axx's kafka pack declared, serialized as its publish steps serialize: " +
-			"Avro, with the Schema Registry, when the record's factory is Avro; text otherwise. Builds on stormbreaker-core " +
+			"an Avro or a Protobuf factory's records with its schema and the Schema Registry, a JSON factory's with its JSON Schema " +
+			"when the topic's producer has KafkaJsonSchemaSerializer, and as JSON text otherwise. Builds on stormbreaker-core " +
 			"(list it in axx-packs.yaml): binding a stream declares the identities it will create before anything is published.",
 		Steps: steps(),
 	}
@@ -193,9 +190,14 @@ func steps() []core.StepDef {
 		},
 		{
 			ID: stepPublishSchema, Keyword: "When",
-			Expr:     "the {word} stream is published using schema {filepath} at {int} events per second",
-			Doc:      "Publish the stream's events as values of an Avro schema, whatever their factory says.",
-			Examples: []string{"When the scans stream is published using schema schemas/depot-scan.avsc at 25 events per second"},
+			Expr: "the {word} stream is published using schema {filepath} at {int} events per second",
+			Doc: "Publish the stream's events as values of a schema, whatever their factory says: Avro (`.avsc`), JSON Schema (`.json`) " +
+				"or Protobuf (`.proto`, its message after a `#`), through a topic client whose producer has the serializer of that kind.",
+			Examples: []string{
+				"When the scans stream is published using schema schemas/depot-scan.avsc at 25 events per second",
+				"When the scans stream is published using schema schemas/depot-scan.schema.json at 25 events per second",
+				"When the scans stream is published using schema schemas/scans.proto#ShipmentScanned at 25 events per second",
+			},
 			Run: func(sc *core.Scenario, a core.Args) error {
 				return publish(sc, a.String(0), a.String(1), float64(a.Int(2)))
 			},
@@ -315,41 +317,7 @@ func observe(sc *core.Scenario, r *sbcore.Run) error {
 	return nil
 }
 
-// encoder turns records into Kafka records for one binding.
-type encoder struct {
-	b        *binding
-	ser      *kafka.Serializer
-	fixtures string
-	schema   string // an explicit schema's text; "" for each record's own
-
-	mu      sync.Mutex
-	schemas map[string]string
-}
-
-func (e *encoder) schemaOf(rec *streams.Record) (string, error) {
-	if e.schema != "" {
-		return e.schema, nil
-	}
-	if rec.Family != "avro" {
-		return "", nil
-	}
-	ref, _, _ := strings.Cut(rec.Schema, "#")
-	if ref == "" {
-		return "", fmt.Errorf("%s is an Avro fixture with no schema", rec.Ref)
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if s, ok := e.schemas[ref]; ok {
-		return s, nil
-	}
-	b, err := os.ReadFile(filepath.Join(e.fixtures, filepath.FromSlash(ref)))
-	if err != nil {
-		return "", err
-	}
-	e.schemas[ref] = string(b)
-	return string(b), nil
-}
-
+// record is a stream's record as a Kafka one: its key, its value and its headers.
 func (e *encoder) record(ctx context.Context, rec *streams.Record) (*kgo.Record, error) {
 	kr := &kgo.Record{Topic: e.b.topic}
 	key := rec.Identity()
@@ -363,23 +331,12 @@ func (e *encoder) record(ctx context.Context, rec *streams.Record) (*kgo.Record,
 		}
 		key = fmt.Sprint(v)
 	}
-	k, err := e.ser.Key(ctx, key)
-	if err != nil {
+	var err error
+	if kr.Key, err = e.ser.Key(ctx, key); err != nil {
 		return nil, err
 	}
-	kr.Key = k
-	schema, err := e.schemaOf(rec)
-	if err != nil {
-		return nil, err
-	}
-	// The family decides, not whether a schema is declared: a JSON factory with a JSON Schema
-	// publishes JSON.
-	if schema != "" {
-		if kr.Value, err = e.ser.AvroJSON(ctx, schema, rec.Data.CompactJSON()); err != nil {
-			return nil, fmt.Errorf("%s key %d: %w", rec.Ref, rec.Key, err)
-		}
-	} else {
-		kr.Value = rec.Data.CompactJSON()
+	if kr.Value, err = e.value(ctx, rec); err != nil {
+		return nil, fmt.Errorf("%s key %d: %w", rec.Ref, rec.Key, err)
 	}
 	if e.b.headMeta != "" {
 		v := rec.Metadata.Get(e.b.headMeta)
@@ -417,47 +374,23 @@ func publish(sc *core.Scenario, name, schemaFile string, rate float64) error {
 	if err != nil {
 		return err
 	}
-	cl, err := b.service.Producer(sc, b.topic)
-	if err != nil {
-		return err
-	}
 	ser, err := b.service.Serializer(sc, b.topic)
 	if err != nil {
 		return err
 	}
-	enc := &encoder{b: b, ser: ser, fixtures: r.Fixtures(), schemas: map[string]string{}}
+	enc := newEncoder(sc.Context(), b, ser, r.Fixtures())
 	if schemaFile != "" {
-		path, err := sc.ResolvePath(schemaFile)
-		if err != nil {
+		if enc.schema, err = namedSchema(schemaFile, sc.ResolvePath); err != nil {
 			return err
 		}
-		text, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		enc.schema = string(text)
 	}
-	ctx := sc.Context()
-	records := func(yield func(*kgo.Record, error) bool) {
-		for rec, err := range b.stream.All() {
-			if err != nil {
-				yield(nil, err)
-				return
-			}
-			kr, err := enc.record(ctx, rec)
-			if !yield(kr, err) || err != nil {
-				return
-			}
-		}
+	opts, err := b.service.ProducerOpts(sc, b.topic)
+	if err != nil {
+		return err
 	}
-	// A producer connects to the partitions' leaders, and an Avro serializer registers its schema,
-	// on their first event: the warm start does both before the rate applies, so a cold producer
-	// neither drifts nor fills the in-flight bound in its first moments.
 	live := &arrival.Live{}
 	r.Load(name, sbcore.Arrivals(name, "kafka", b.topic, rate, b.stream.Records(), live))
-	res, err := arrival.Run(ctx, rate, records, func(ctx context.Context, kr *kgo.Record) error {
-		return cl.ProduceSync(ctx, kr).FirstErr()
-	}, arrival.Options{MaxInFlight: st.maxInFlight, MaxDrift: st.maxDrift, Warm: true, Live: live})
+	res, err := drive(sc.Context(), opts, b.stream, enc, rate, st, live)
 	if res != nil {
 		c := stateKey.Of(sc)
 		c.mu.Lock()
@@ -472,6 +405,34 @@ func publish(sc *core.Scenario, name, schemaFile string, rate float64) error {
 		sc.Log("stormbreaker-kafka: %s to %s: %d sent at %g/s, %d failed", name, b.topic, res.Sent, rate, res.Failed)
 	}
 	return err
+}
+
+// drive publishes a stream's records at rate, with a client of its own: the options given, and a
+// buffer that holds everything the in-flight bound allows, so that the bound decides when a publish
+// stops, never a wait to buffer that would look like a slow driver.
+func drive(ctx context.Context, opts []kgo.Opt, stream *streams.Stream, enc *encoder, rate float64, st *settings, live *arrival.Live) (*arrival.Result, error) {
+	maxInFlight := st.maxInFlight
+	if maxInFlight <= 0 {
+		maxInFlight = max(50_000, int64(rate))
+	}
+	size := arrival.BatchSize(rate)
+	cl, err := kgo.NewClient(append(opts, kgo.MaxBufferedRecords(int(maxInFlight)+2*size))...)
+	if err != nil {
+		return nil, err
+	}
+	defer cl.Close()
+	records := arrival.Batches(streams.Chunks(ctx, stream, stream.KeysFor(size), 0, func(rec *streams.Record) (*kgo.Record, error) {
+		return enc.record(ctx, rec)
+	}), size)
+	// A producer connects to the partitions' leaders, and a Confluent serializer registers its schema,
+	// on their first event: the warm start does both before the rate applies, so a cold producer
+	// neither drifts nor fills the in-flight bound in its first moments.
+	return arrival.RunBatches(ctx, rate, records, func(ctx context.Context, batch []*kgo.Record, done func(error)) {
+		promise := func(_ *kgo.Record, err error) { done(err) }
+		for _, kr := range batch {
+			cl.Produce(ctx, kr, promise)
+		}
+	}, arrival.Options{MaxInFlight: maxInFlight, MaxDrift: st.maxDrift, Warm: true, Live: live})
 }
 
 // caughtUp waits for a consumer group's lag on a topic to reach zero.

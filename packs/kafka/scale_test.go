@@ -26,6 +26,8 @@ import (
 // Avro with a real Schema Registry, and counts what reached the topic. STORMBREAKER_SCALE_RATES
 // (e.g. "100000,200000") replaces the rates, each tried as JSON and as Avro.
 // STORMBREAKER_SCALE_WARM publishes that many records through the same producer first.
+// STORMBREAKER_SCALE_SECONDS is how long each publish lasts (10 by default), and
+// STORMBREAKER_SCALE_PAD adds that many bytes to each JSON record (139 bytes on its own).
 //
 //	STORMBREAKER_SCALE_KAFKA=localhost:19092 STORMBREAKER_SCALE_REGISTRY=http://localhost:18095 \
 //	  go test -tags scale -run PublishAtScale -timeout 30m -v ./packs/kafka
@@ -45,7 +47,8 @@ func TestPublishAtScale(t *testing.T) {
 	}
 	lab := labtest.New(t)
 	lab.Start("parcels", "east", []string{"delivery"}, dispatcher.Hooks{})
-	const seconds = 10
+	seconds := envInt("STORMBREAKER_SCALE_SECONDS", 10)
+	pad := envInt("STORMBREAKER_SCALE_PAD", 0)
 	type publish struct {
 		name    string
 		avro    bool
@@ -104,6 +107,18 @@ func TestPublishAtScale(t *testing.T) {
 		for _, e := range entries {
 			b, _ := os.ReadFile(filepath.Join("testdata/root", e.Name()))
 			_ = os.WriteFile(filepath.Join(root, e.Name()), b, 0o644)
+		}
+		// Records the size of a real event: their JSON's size plus pad bytes.
+		if pad > 0 {
+			f := filepath.Join(root, "parcel-registered.prototype.yaml")
+			b, err := os.ReadFile(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			padded := strings.Replace(string(b), "data:\n", "data:\n  padding: "+strings.Repeat("x", pad)+"\n", 1)
+			if err := os.WriteFile(f, []byte(padded), 0o644); err != nil {
+				t.Fatal(err)
+			}
 		}
 		_ = os.WriteFile(filepath.Join(root, "scale.stream.yaml"), fmt.Appendf(nil, "count: %d\nmix: [{fixture: %s, weight: 1}]\n", count, c.fixture), 0o644)
 		warm := int64(envInt("STORMBREAKER_SCALE_WARM", 0))

@@ -65,7 +65,7 @@ export function toMarkdown(entry: CollectionEntry<'docs'>): string {
 	let body = entry.body ?? '';
 	if (entry.filePath?.endsWith('.mdx')) body = mdxToMarkdown(body);
 	// Maintainer notes are not content.
-	body = body.replace(/^<!-- (TODO\(verify\)|Code generated)[\s\S]*?-->[ \t]*$/gm, '').replace(/\n{3,}/g, '\n\n');
+	body = body.replace(/^<!-- (TODO\(verify\)|Code generated|x-release-please)[\s\S]*?-->[ \t]*$/gm, '').replace(/\n{3,}/g, '\n\n');
 	const parts = [`# ${title}`];
 	if (description) parts.push(`> ${description}`);
 	if (hero?.tagline) parts.push(hero.tagline);

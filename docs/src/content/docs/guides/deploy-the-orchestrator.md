@@ -13,11 +13,13 @@ It is small: SQLite on a volume, one replica.
 
 ## Run it
 
+With the [`stormbreaker` command](/guides/install/#the-command):
+
 ```sh
 stormbreaker orchestrator serve --addr :8080 --db /data/orchestrator.db --token "$TOKEN"
 ```
 
-Or the image, `ghcr.io/nimbusxr/stormbreaker-orchestrator`, which serves on 8080 and keeps its database in `/data`. In Kubernetes:
+Or [the image](/guides/install/#the-images), `ghcr.io/nimbusxr/stormbreaker-orchestrator`, which serves on 8080 and keeps its database in `/data`. In Kubernetes:
 
 - **Run one replica, with the `Recreate` strategy.** One database means one writer.
 - **Give it a persistent volume sized to its runs** ([below](#size-its-volume)). It stores identities and where they are, never payloads.

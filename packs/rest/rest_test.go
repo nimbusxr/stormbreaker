@@ -288,3 +288,20 @@ func TestAddressesSayWhatIsMissing(t *testing.T) {
 		t.Error("a stream that is not bound was accepted")
 	}
 }
+
+// axx expands a step's values once, before the step runs (its ADR 0023): expanding one again would
+// read a reference the feature escaped, or one in what a service said.
+func TestAStepsValueIsNotExpandedAgain(t *testing.T) {
+	suite := core.NewSuite(core.SuiteOptions{Interpolate: func(string) string { return "expanded again" }})
+	sc := core.NewScenario(context.Background(), core.ScenarioInfo{}, suite, &sink{})
+	b := &binding{pathSet: map[string]string{}, querySet: map[string]string{}, headerSet: map[string]string{}}
+	stateKey.Of(sc).bindings["parcels"] = b
+	for id, set := range map[string]map[string]string{"path-variable": b.pathSet, "query-parameter": b.querySet, "header": b.headerSet} {
+		if err := step(t, "stormbreaker.rest.stream."+id)(sc, args("parcels", "note", "${sys:name}")); err != nil {
+			t.Fatal(err)
+		}
+		if set["note"] != "${sys:name}" {
+			t.Errorf("the %s is %q, not the value the step was given", id, set["note"])
+		}
+	}
+}

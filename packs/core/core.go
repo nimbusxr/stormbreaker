@@ -21,6 +21,7 @@ import (
 
 	"github.com/nimbusxr/axx/core"
 	"github.com/nimbusxr/axx/fixtures"
+	"github.com/nimbusxr/axx/packs/rest"
 
 	"github.com/nimbusxr/stormbreaker/protocol"
 	"github.com/nimbusxr/stormbreaker/streams"
@@ -124,6 +125,8 @@ type Run struct {
 	dirty     bool
 	observers []func(*Run) error
 	observed  map[string]bool
+	keyword   string // Given, When or Then: the one the scenario's steps are under
+	wrote     *write // the first thing it sent by hand that is likely to create data
 	gone      bool
 	stop      context.CancelFunc
 	beats     sync.WaitGroup
@@ -470,14 +473,20 @@ func (r *Run) heartbeat(ctx context.Context) {
 	}
 }
 
-// traffic are the step definitions that send traffic: the steps the gate holds back.
+// traffic are the step definitions that send traffic wherever a scenario has them: the steps the
+// gate holds back even under a Given.
 var traffic = struct {
 	sync.Mutex
 	ids map[string]bool
 }{ids: map[string]bool{
 	// axx's own: a REST request executed, a Kafka event published.
-	"rest.execute": true, "kafka.event.publish": true, "kafka.event.publish.schema": true,
+	stepExecute: true, "kafka.event.publish": true, "kafka.event.publish.schema": true,
 }}
+
+const (
+	stepExecute  = "rest.execute"
+	stepComplete = "stormbreaker.run.traffic-complete"
+)
 
 // Traffic registers step definitions (StepDef IDs) that send traffic, for the readiness gate to
 // hold back until the run is ready. A pack whose steps send registers them in its Pack function.
@@ -489,22 +498,31 @@ func Traffic(definitions ...string) {
 	}
 }
 
-// sendsTraffic reports whether the step about to run sends traffic. A step whose definition the
-// host does not say counts as one: better to hold it at the gate than to let traffic past it.
-func sendsTraffic(st *core.StepInfo) bool {
+// sendsTraffic reports whether the step about to run sends traffic: a registered one, and any the
+// scenario has under a When, which in every axx pack is what acts on the system: a call, a message, a
+// file, a click. Holding one that sends nothing costs nothing, as the gate is open unless the run
+// declared something new. A step whose definition the host does not say counts as one: better to
+// hold it at the gate than to let traffic past it.
+func (r *Run) sendsTraffic(st *core.StepInfo) bool {
 	if st == nil || st.Definition == "" {
 		return true
 	}
+	r.mu.Lock()
+	if st.Keyword == "Given" || st.Keyword == "When" || st.Keyword == "Then" {
+		r.keyword = st.Keyword // And, But and * are more of the same
+	}
+	acts := r.keyword == "When" && st.Definition != stepComplete
+	r.mu.Unlock()
 	traffic.Lock()
 	defer traffic.Unlock()
-	return traffic.ids[st.Definition]
+	return acts || traffic.ids[st.Definition]
 }
 
 // beforeStep, before a step that sends traffic, runs the run's observers (which declare what
 // the scenario staged by hand), then waits at the gate if the run declared anything new.
 func beforeStep(sc *core.Scenario) error {
 	r, ok := Current(sc)
-	if !ok || !sendsTraffic(sc.Step()) {
+	if !ok || !r.sendsTraffic(sc.Step()) {
 		return nil
 	}
 	r.mu.Lock()
@@ -515,7 +533,63 @@ func beforeStep(sc *core.Scenario) error {
 			return err
 		}
 	}
+	r.noteWrite(sc)
 	return r.Ready(sc.Context())
+}
+
+// write is what a scenario sent by hand, the line that sent it, and how to say where its identity is.
+type write struct {
+	line      int
+	what, how string
+}
+
+// noteWrite keeps the first step that sends something by hand that is likely to create data.
+func (r *Run) noteWrite(sc *core.Scenario) {
+	st := sc.Step()
+	if st == nil {
+		return
+	}
+	w := write{line: st.Line}
+	switch st.Definition {
+	case stepExecute:
+		if !writes(sc) {
+			return
+		}
+		w.what, w.how = "a request", `"the requests are identified by $.reference"`
+	case "kafka.event.publish", "kafka.event.publish.schema":
+		w.what, w.how = "an event", `"the <topic> kafka events are identified by the payload $.id"`
+	default:
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.wrote == nil {
+		r.wrote = &w
+	}
+}
+
+// warnUndeclared says, as the scenario ends, that what it sent by hand was never declared: nobody
+// cleans that up. It waits for the end because a response can hold the identity.
+func (r *Run) warnUndeclared() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if w := r.wrote; w != nil && len(r.observed) == 0 {
+		r.sc.Log("warning: line %d sends %s, and the run declared no identity for what it creates, so no dispatcher cleans it up. "+
+			"Say where its identity is with %s, or name it with \"the run creates ...\".", w.line, w.what, w.how)
+	}
+}
+
+// writes reports whether the scenario has staged a request that can create something.
+func writes(sc *core.Scenario) bool {
+	for _, svc := range rest.Context(sc).Services() {
+		for _, req := range svc.Requests() {
+			switch strings.ToUpper(req.Method) {
+			case http.MethodPost, http.MethodPut, http.MethodPatch:
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // restartPatience is how long a run's closing calls keep trying an orchestrator that does not
@@ -559,6 +633,7 @@ func unanswered(err error) bool {
 func (r *Run) close() error {
 	r.stop()
 	r.beats.Wait()
+	r.warnUndeclared()
 	ctx := context.Background()
 	defer r.attachJournal(ctx)
 	r.reportFinal(ctx)
@@ -650,7 +725,28 @@ func steps() []core.StepDef {
 			},
 		},
 		{
-			ID: "stormbreaker.run.traffic-complete", Keyword: "When", Expr: "the run's traffic is complete",
+			ID: "stormbreaker.run.creates", Keyword: "Given", Expr: "the run creates {string} in {word} at {word}",
+			Doc: "Declare an identity the run creates, by its value: in a store, at a place in it. It is for what no other step " +
+				"can read: an identity in a URL, one the service makes up and answers with, or one a step of another axx " +
+				"pack sends. The team's dispatcher finds it in the run's footprint and cleans it up. Declare it before it is " +
+				"sent where the scenario knows it. For one a response holds, keep the value where the scenario checks it " +
+				"(`$>claimId`), and declare it next: `${var:claimId}`.",
+			Examples: []string{`Given the run creates "PCL-1" in parcels at /parcels`, `And the run creates "${var:claimId}" in claims at $.id`},
+			TextArgs: []int{0},
+			Run: func(sc *core.Scenario, a core.Args) error {
+				r, err := mustRun(sc)
+				if err != nil {
+					return err
+				}
+				id := a.String(0)
+				if strings.TrimSpace(id) == "" {
+					return core.Failf("the identity the run creates in %s at %s is empty", a.String(1), a.String(2))
+				}
+				return r.DeclareObserved(sc.Context(), a.String(1), a.String(2), []string{id})
+			},
+		},
+		{
+			ID: stepComplete, Keyword: "When", Expr: "the run's traffic is complete",
 			Doc: "Close the run's window now: the run's traffic is done. Checks over the run, like Prometheus's, then judge " +
 				"the window it closed; without this step the window closes when the scenario ends.",
 			Examples: []string{"When the run's traffic is complete"},

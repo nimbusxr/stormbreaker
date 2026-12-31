@@ -3,18 +3,28 @@ title: Your first run
 description: Point stormbreaker at your own service, with a stream of your own data, a dispatcher, and a load scenario.
 ---
 
-This tutorial takes a service of yours from no load test at all to a load run that cleans up after itself. It assumes an orchestrator is running in the environment ([deploy one](/guides/deploy-the-orchestrator/), or use the lab's on `localhost:18080`).
+This tutorial takes a service of yours from no load test at all to a load run that cleans up after itself.
+
+## You need
+
+- [axx](https://axx.nimbusxr.us/guides/install/), which runs the suite, and builds stormbreaker's packs into itself.
+- An orchestrator running in the environment: [deploy one](/guides/deploy-the-orchestrator/), or use the lab's on `localhost:18080`.
+- The [`stormbreaker` command](/guides/install/#the-command), if you want to check a stream before a run. The suite does not need it.
 
 ## 1. Add the packs
 
-In your acceptance suite's `axx-packs.yaml`:
+In your acceptance suite's `axx-packs.yaml` ([every pack](/guides/install/#the-packs)):
+
+<!-- x-release-please-start-version -->
 
 ```yaml title="axx-packs.yaml"
 packs:
   - rest
-  - github.com/nimbusxr/stormbreaker/packs/core@v0.1.0
-  - github.com/nimbusxr/stormbreaker/packs/rest@v0.1.0
+  - github.com/nimbusxr/stormbreaker/packs/core@v0.1.1
+  - github.com/nimbusxr/stormbreaker/packs/rest@v0.1.1
 ```
+
+<!-- x-release-please-end -->
 
 And tell stormbreaker-core where the orchestrator is, in `axx.yaml`:
 

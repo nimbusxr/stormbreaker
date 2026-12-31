@@ -32,7 +32,7 @@ A stormbreaker run is an axx scenario that runs against a shared environment and
 
 - **Never invent step text.** The step index is https://stormbreaker.nimbusxr.us/references/step-index/ (axx's at https://axx.nimbusxr.us/references/step-index/); `axx steps` lists the project's.
 - **A value means what it says** (axx's rule, in every pack): `42` is an integer, `1.5` a decimal, `"42"` the string, and checks are strict. In a step's own text, the string is `'"42"'`. `axx validate` names the form to write.
-- **Declare before sending.** Binding a stream declares its identities. Hand-written requests and events join a run with "the requests are identified by <json paths>" or "the <topic> kafka events are identified by the payload <path>".
+- **Declare before sending.** Binding a stream declares its identities. Hand-written requests and events join a run with "the requests are identified by <json paths>" or "the <topic> kafka events are identified by the payload <path>". Name any other identity a run creates (in a URL, sent by another axx pack, or made up by the service) with "the run creates "<id>" in <store> at <place>"; keep one a response holds with `$>name`, and name it as `${var:name}`.
 - **Data looks real.** Don't put "test" or a run id in identities. Derived UUIDs are the default.
 - **Open model.** A rate is arrivals per second, not concurrency. Don't loop requests yourself.
 - **One run at a time per group.** A run holds every dispatcher in its group until it closes; a scenario whose group is held waits its turn (`packs.stormbreaker-core.turn`, 30m). Don't split one test into parallel runs on the same group, and give unrelated teams groups of their own.
