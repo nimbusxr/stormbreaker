@@ -38,7 +38,7 @@ func RunWindow(sc *core.Scenario, source string, minimum time.Duration) (Window,
 		return Window{}, fmt.Errorf("a check over the run needs a stormbreaker run: tag the scenario @%s<group>, with %s in axx-packs.yaml",
 			sbcore.TagGroup, sbcore.Name)
 	}
-	run, err := r.Client().Run(sc.Context(), r.ID())
+	run, err := r.View(sc.Context())
 	if err != nil {
 		return Window{}, err
 	}

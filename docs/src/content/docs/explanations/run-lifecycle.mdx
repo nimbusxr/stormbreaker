@@ -18,7 +18,7 @@ A run is one scenario's coordinated test, from its opening to the end of its cle
 | Settle | `run.traffic-complete`, `run.settled` | the suite | the window closes; the scenario waits for downstream to drain, if it asks to |
 | Judge | | the suite | criteria are judged over the window: the client view and the platform view |
 | Clean up | `run.cleanup-ready` | every dispatcher | each removes what its systems created and proves it; rounds run until each is complete |
-| Close | `closed` | the orchestrator | every instance completed (or is unreachable), on the footprint as it is now |
+| Close | `closed` | the orchestrator | every instance completed (or is unreachable), on the footprint as it is now. A run put together again [after a loss](/explanations/guarantees/#when-the-storage-is-lost) waits for the unreachable too |
 
 ## The readiness gate
 

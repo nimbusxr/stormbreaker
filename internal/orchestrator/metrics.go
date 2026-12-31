@@ -59,6 +59,9 @@ func (o *Orchestrator) metrics(w http.ResponseWriter, r *http.Request) error {
 		{"stormbreaker_runs_unfinished", "Runs kept that closed at the cleanup deadline, some instances never completing.", `select count(*) from runs where unfinished = 1`},
 		{"stormbreaker_runs_failed", "Runs kept that failed at their readiness gate.", `select count(*) from runs where failed = 1`},
 		{"stormbreaker_runs_abandoned", "Runs kept that their suites abandoned.", `select count(*) from runs where abandoned = 1`},
+		{"stormbreaker_runs_awaiting", "Runs put together again that stay open for a dispatcher to come back, or for their project to generate a stream.", `select count(*) from runs r where state != 'closed' and restored = 1 and (
+			exists (select 1 from run_dispatchers d where d.run_id = r.id and d.awaited = 1) or exists (select 1 from run_project_streams s where s.run_id = r.id and s.missing = 1))`},
+		{"stormbreaker_runs_restoring", "Runs being put together again after a restart, or a loss of the store.", `select count(*) from runs where restoring != 0 and state != 'closed'`},
 		{"stormbreaker_claims_open", "Identities claimed into the footprints of runs not yet closed.", `select coalesce(sum(claims), 0) from runs where state != 'closed'`},
 		{"stormbreaker_claims_kept", "Identities claimed into every footprint the store still holds.", `select coalesce(sum(claims), 0) from runs where footprint_pruned = 0`},
 	} {
@@ -92,7 +95,7 @@ func (o *Orchestrator) metrics(w http.ResponseWriter, r *http.Request) error {
 	gauge("stormbreaker_store_reusable_bytes", "Of that, pages freed by pruning and free for reuse.")
 	fmt.Fprintf(&b, "stormbreaker_store_reusable_bytes %d\n", reusable)
 	if free, ok := o.room(); ok {
-		gauge("stormbreaker_volume_free_bytes", "Free bytes on the database's volume.")
+		gauge("stormbreaker_volume_free_bytes", "Bytes the store may still take: free on its volume, or left of its limit.")
 		fmt.Fprintf(&b, "stormbreaker_volume_free_bytes %d\n", free)
 	}
 	gauge("stormbreaker_volume_reserve_bytes", "The room the orchestrator keeps: below it, it takes no new runs or declarations.")

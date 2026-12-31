@@ -1,6 +1,6 @@
 # 0010: The orchestrator keeps its records in SQLite
 
-- Status: Accepted
+- Status: Accepted, amended by [0029](0029-runs-outlive-the-orchestrators-storage.md): with a record key, runs survive the loss of the database
 - Date: 2026-11-01
 
 ## Decision

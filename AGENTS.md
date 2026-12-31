@@ -15,7 +15,11 @@ This file is for agents *contributing to stormbreaker*.
   - runs, and the **readiness gate** each run must pass before traffic flows;
   - each run's **footprint**: the append-only claims of what the run created;
   - the notifications (signed webhooks) it fans out to dispatchers, plus the event feed as a backstop;
-  - each run's journal.
+  - each run's journal;
+  - with a record key, each run's **record** (ADR 0029): sealed, kept by the run's suite and dispatchers,
+    and handed back to an orchestrator that lost its storage (`records.go`, `restore.go`). Such a run stays
+    open for a dispatcher that is still away, and for a stream only its project can generate, which
+    stormbreaker-core's `axx stormbreaker restore` declares again (`packs/core/command.go`).
 
   Its HTTP contract is `api/orchestrator.openapi.yaml`, embedded and served at `/openapi.yaml`.
 - **dispatcher** (`internal/dispatcher`, `stormbreaker dispatcher serve`): one per team app per
@@ -61,7 +65,8 @@ This file is for agents *contributing to stormbreaker*.
   - the lab's services (`parcels`, `tracking`) and their teams' dispatchers;
   - the kind lab (`lab/`; `lab/scripts/local.sh` runs a subset on one machine);
   - the acceptance suite (`acceptance/`), which lists stormbreaker's packs by path.
-- `internal/labtest`: an orchestrator and dispatchers in one process, for the packs' tests.
+- `internal/labtest`: an orchestrator and dispatchers in one process, for the packs' tests. It can go
+  down, lose its store and come back.
   `internal/catalog` holds the frozen step catalog's test.
 - `docs/`: the Starlight site, set up as axx's is, with the same hero axe.
   - `docs/scripts/gen.mjs` runs `internal/tools/docsgen`, which writes the packs' reference pages and
@@ -93,6 +98,9 @@ This file is for agents *contributing to stormbreaker*.
   transition is durable before it is fanned out, and every phase is idempotent.
 - A dispatcher's declaration must be a pure function of the footprint, or prepare rounds never
   converge.
+- A run must survive the loss of the orchestrator's store at any moment. State that a run is cleaned up
+  from, and that is neither generated from its streams nor declared again by its dispatchers, goes in
+  its record.
 - Nothing test-shaped runs in the environment's cluster except the orchestrator, the dispatchers and
   the mocks. The suite runs on the CI runner.
 - Never hand-edit generated files.

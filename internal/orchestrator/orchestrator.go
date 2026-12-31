@@ -68,6 +68,14 @@ type Config struct {
 	// no new runs and no declarations, so that a full disk never breaks a run halfway. Removals,
 	// statuses and closing still go through. Zero keeps none (ADR 0016).
 	DiskReserve int64
+	// StoreLimit is the most, in bytes, the store may take, where its volume does not say: a pod's
+	// own disk, whose limit the node enforces by evicting the pod. The reserve is kept below it. Zero
+	// takes the volume's word.
+	StoreLimit int64
+	// RecordKey seals the runs' records, which the suites and the dispatchers keep, and hand back
+	// should the orchestrator lose its storage (ADR 0029). Empty issues none: then the storage has to
+	// be one that is not lost.
+	RecordKey string
 }
 
 func (c Config) withDefaults() Config {
@@ -93,6 +101,9 @@ func (c Config) withDefaults() Config {
 	c.FootprintRetention = min(c.FootprintRetention, c.Retention)
 	if c.DiskReserve == 0 {
 		c.DiskReserve = 1 << 30
+		if c.StoreLimit > 0 {
+			c.DiskReserve = min(c.DiskReserve, c.StoreLimit/10)
+		}
 	}
 	if c.FanoutWorkers <= 0 {
 		c.FanoutWorkers = 16
@@ -115,12 +126,19 @@ type Orchestrator struct {
 	leases leaseBook
 	// progress is the latest each run's suite said about how it is going (ADR 0027).
 	progress progressBook
-	log      *slog.Logger
-	http     *http.Client
-	now      func() time.Time
+	// sealer seals the runs' records; nil when none are issued. recordsHeld are those sealed last,
+	// and restorers the runs whose streams are being declared again (ADR 0029).
+	sealer      *sealer
+	recordsHeld recordBook
+	restorers   restorers
+	log         *slog.Logger
+	http        *http.Client
+	now         func() time.Time
 	// started is when this process began serving. While it was down, nobody could renew a
 	// lease or report, so for one lease after it no silence counts against anyone.
 	started time.Time
+	// start is this start's own id, on every response (protocol.StartHeader).
+	start string
 }
 
 // Option configures an Orchestrator.
@@ -139,12 +157,22 @@ func WithHTTPClient(c *http.Client) Option { return func(o *Orchestrator) { o.ht
 // to date.
 func Open(ctx context.Context, cfg Config, opts ...Option) (*Orchestrator, error) {
 	cfg = cfg.withDefaults()
+	if cfg.StoreLimit > 0 && cfg.DiskReserve >= cfg.StoreLimit {
+		return nil, fmt.Errorf("the disk reserve (%s) leaves nothing of the store limit (%s)", sizeOf(cfg.DiskReserve), sizeOf(cfg.StoreLimit))
+	}
+	var seals *sealer
+	if cfg.RecordKey != "" {
+		var err error
+		if seals, err = newSealer(cfg.RecordKey); err != nil {
+			return nil, err
+		}
+	}
 	db, ro, cp, err := openDB(ctx, cfg.DB)
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", cfg.DB, err)
 	}
 	o := &Orchestrator{
-		cfg: cfg, db: db, ro: ro, cp: cp, log: slog.Default(), now: time.Now,
+		cfg: cfg, db: db, ro: ro, cp: cp, log: slog.Default(), now: time.Now, sealer: seals, start: newID("", 8),
 		leases: leaseBook{holders: map[leaseKey]leaseHolder{}, pending: map[leaseKey]int64{}},
 	}
 	for _, opt := range opts {
@@ -160,6 +188,10 @@ func Open(ctx context.Context, cfg Config, opts ...Option) (*Orchestrator, error
 		db.Close()
 		return nil, err
 	}
+	if err := o.distrust(ctx); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return o, nil
 }
 
@@ -172,6 +204,7 @@ func (o *Orchestrator) settling() bool {
 
 // Close writes the renewals it holds and closes the orchestrator's database.
 func (o *Orchestrator) Close() error {
+	o.restorers.close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := o.flushLeases(ctx); err != nil {
@@ -402,6 +435,10 @@ func (o *Orchestrator) Register(ctx context.Context, r protocol.Registration) (*
 	if err := speaks("dispatcher "+r.Name+"/"+r.Instance, "dispatcher-sdk", r.Protocol); err != nil {
 		return nil, err
 	}
+	if o.issues() && !r.Records {
+		// It would drop a run the orchestrator lost, and leave the run's data behind.
+		return nil, refuse(http.StatusUnprocessableEntity, "dispatcher %s/%s does not keep run records, and this orchestrator needs its dispatchers to: upgrade its dispatcher-sdk", r.Name, r.Instance)
+	}
 	now := o.now()
 	lease := now.Add(o.cfg.Lease)
 	k, holder := leaseKey{r.Name, r.Instance}, leaseHolder{team: r.Team, callback: r.CallbackURL, secret: r.Secret}
@@ -575,6 +612,10 @@ type runRow struct {
 	closedAt                    sql.NullInt64
 	released                    bool
 	unfinished                  bool
+	recordSeq                   int64
+	restoring                   int
+	restored                    bool
+	restoringSince              sql.NullInt64
 }
 
 // holds is whether the run still holds its group's dispatchers (ADR 0015).
@@ -583,9 +624,11 @@ func (r *runRow) holds() bool { return r.state != protocol.StateClosed && !r.rel
 func (o *Orchestrator) runRow(ctx context.Context, q querier, id string) (*runRow, error) {
 	var r runRow
 	err := q.QueryRowContext(ctx, `select id, group_name, state, initiator, failed, fail_reason, abandoned, opened_at, window_from,
-		window_to, lease_expires_at, footprint_updated_at, footprint_version, claims, cleanup_at, closed_at, released, unfinished from runs where id = ?`, id).
+		window_to, lease_expires_at, footprint_updated_at, footprint_version, claims, cleanup_at, closed_at, released, unfinished,
+		record_seq, restoring, restored, restoring_since from runs where id = ?`, id).
 		Scan(&r.id, &r.group, &r.state, &r.initiator, &r.failed, &r.failReason, &r.abandoned, &r.openedAt, &r.windowFrom,
-			&r.windowTo, &r.leaseExpiresAt, &r.footprintUpdatedAt, &r.footprintVersion, &r.claims, &r.cleanupAt, &r.closedAt, &r.released, &r.unfinished)
+			&r.windowTo, &r.leaseExpiresAt, &r.footprintUpdatedAt, &r.footprintVersion, &r.claims, &r.cleanupAt, &r.closedAt, &r.released, &r.unfinished,
+			&r.recordSeq, &r.restoring, &r.restored, &r.restoringSince)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, refuse(http.StatusNotFound, "no run with id %s", id)
 	}
@@ -602,10 +645,12 @@ type runDispatcherRow struct {
 	lastStatus, evidence, detail sql.NullString
 	lastReportAt                 sql.NullInt64
 	footprintVersion             int64
+	recordSeq                    int64
+	awaited                      bool
 }
 
 func (o *Orchestrator) runDispatchers(ctx context.Context, q querier, runID string) ([]runDispatcherRow, error) {
-	rows, err := q.QueryContext(ctx, `select name, instance, required, state, last_status, evidence, detail, last_report_at, footprint_version
+	rows, err := q.QueryContext(ctx, `select name, instance, required, state, last_status, evidence, detail, last_report_at, footprint_version, record_seq, awaited
 		from run_dispatchers where run_id = ? order by name, instance`, runID)
 	if err != nil {
 		return nil, err
@@ -614,7 +659,7 @@ func (o *Orchestrator) runDispatchers(ctx context.Context, q querier, runID stri
 	var out []runDispatcherRow
 	for rows.Next() {
 		var d runDispatcherRow
-		if err := rows.Scan(&d.name, &d.instance, &d.required, &d.state, &d.lastStatus, &d.evidence, &d.detail, &d.lastReportAt, &d.footprintVersion); err != nil {
+		if err := rows.Scan(&d.name, &d.instance, &d.required, &d.state, &d.lastStatus, &d.evidence, &d.detail, &d.lastReportAt, &d.footprintVersion, &d.recordSeq, &d.awaited); err != nil {
 			return nil, err
 		}
 		out = append(out, d)
@@ -630,6 +675,11 @@ func (o *Orchestrator) OpenRun(ctx context.Context, req protocol.OpenRun) (*prot
 	}
 	if err := o.mustHaveRoom("new runs"); err != nil {
 		return nil, err
+	}
+	if o.issues() && o.settling() {
+		// A run it lost may still hold these dispatchers: whoever has its record is handing it back.
+		return nil, refuse(http.StatusServiceUnavailable, "the orchestrator started less than %s ago, and takes no new runs until those it may have lost are back: try again in %s",
+			o.cfg.Lease, max(time.Second, o.started.Add(o.cfg.Lease).Sub(o.now())).Round(time.Second))
 	}
 	for _, s := range req.Streams {
 		if blank(s.Name) {
@@ -695,6 +745,9 @@ func (o *Orchestrator) OpenRun(ctx context.Context, req protocol.OpenRun) (*prot
 		if err := o.logRun(ctx, tx, id, req.Initiator, text); err != nil {
 			return err
 		}
+		if err := o.bump(ctx, tx, id); err != nil {
+			return err
+		}
 		_, err = o.appendEvent(ctx, tx, id, req.Group, protocol.EventOpened)
 		return err
 	})
@@ -730,27 +783,20 @@ func (o *Orchestrator) view(ctx context.Context, q querier, id string) (*protoco
 		FootprintUpdatedAt: nullMillis(r.footprintUpdatedAt), FootprintVersion: r.footprintVersion,
 		Gate: gate(r, ds), Dispatchers: []protocol.RunDispatcher{}, Streams: []protocol.StreamRef{}, Claims: r.claims, Holds: r.holds(), Unfinished: r.unfinished,
 		CleanupAt: nullMillis(r.cleanupAt), ClosedAt: nullMillis(r.closedAt),
+		Record: r.recordSeq, Restoring: r.restoring != restoringNot && r.state != protocol.StateClosed, Restored: r.restored,
 	}
 	for _, d := range ds {
 		run.Dispatchers = append(run.Dispatchers, protocol.RunDispatcher{
 			Name: d.name, Instance: d.instance, Required: d.required, State: d.state,
 			LastStatus: d.lastStatus.String, Evidence: d.evidence.String, Detail: d.detail.String, LastReportAt: nullMillis(d.lastReportAt),
-			FootprintVersion: d.footprintVersion,
+			FootprintVersion: d.footprintVersion, Record: d.recordSeq, Awaited: d.awaited && r.state != protocol.StateClosed,
 		})
 	}
-	rows, err := q.QueryContext(ctx, `select name, seed from run_streams where run_id = ? order by name`, id)
-	if err != nil {
+	if run.Streams, err = o.runStreams(ctx, q, id); err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var s protocol.StreamRef
-		if err := rows.Scan(&s.Name, &s.Seed); err != nil {
-			return nil, err
-		}
-		run.Streams = append(run.Streams, s)
-	}
-	return run, rows.Err()
+	run.Missing, err = o.missingStreams(ctx, q, r)
+	return run, err
 }
 
 // gate works out the run's readiness gate. It is open when every instance of every required
@@ -759,11 +805,17 @@ func (o *Orchestrator) view(ctx context.Context, q querier, id string) (*protoco
 // before the footprint last grew counts for nothing, however late it reports, because it cannot
 // have seen what grew. That is a fact, not a timer, so the gate needs no settle window that load
 // would get wrong. Every instance answers for itself: only it knows what it prepared.
+//
+// Where the orchestrator issues run records, each required instance also holds the run's record as it
+// is: no traffic flows before someone could put the run together again (ADR 0029).
 func gate(r *runRow, ds []runDispatcherRow) protocol.Gate {
 	if r.failed || r.abandoned {
 		return protocol.Gate{Open: false}
 	}
 	var waiting []string
+	if r.restoring == restoringStreams {
+		waiting = append(waiting, "the orchestrator is declaring the run's streams again")
+	}
 	for _, d := range ds {
 		if !d.required {
 			continue
@@ -774,6 +826,8 @@ func gate(r *runRow, ds []runDispatcherRow) protocol.Gate {
 			waiting = append(waiting, who+" is "+d.state)
 		case d.footprintVersion < r.footprintVersion:
 			waiting = append(waiting, fmt.Sprintf("%s settled on footprint version %d; it is at %d", who, d.footprintVersion, r.footprintVersion))
+		case r.state == protocol.StateOpened && d.recordSeq < r.recordSeq:
+			waiting = append(waiting, who+" does not hold the run's record as it is now")
 		}
 	}
 	return protocol.Gate{Open: len(waiting) == 0, Waiting: waiting}
@@ -836,6 +890,9 @@ func (o *Orchestrator) Publish(ctx context.Context, runID, eventType string) (*p
 				return err
 			}
 		}
+		if err := o.bump(ctx, tx, runID); err != nil {
+			return err
+		}
 		ev, err = o.appendEvent(ctx, tx, runID, r.group, eventType)
 		return err
 	})
@@ -851,6 +908,9 @@ func (o *Orchestrator) abandon(ctx context.Context, q querier, r *runRow, actor,
 	if err := o.logRun(ctx, q, r.id, actor, why+"; cleanup opens"); err != nil {
 		return nil, err
 	}
+	if err := o.bump(ctx, q, r.id); err != nil {
+		return nil, err
+	}
 	return o.appendEvent(ctx, q, r.id, r.group, protocol.EventAbandoned)
 }
 
@@ -861,6 +921,9 @@ func (o *Orchestrator) fail(ctx context.Context, q querier, r *runRow, reason st
 		return err
 	}
 	if err := o.logRun(ctx, q, r.id, "orchestrator", "the run fails: "+reason); err != nil {
+		return err
+	}
+	if err := o.bump(ctx, q, r.id); err != nil {
 		return err
 	}
 	_, err := o.appendEvent(ctx, q, r.id, r.group, protocol.EventFailed)
@@ -893,6 +956,9 @@ func (o *Orchestrator) addStream(ctx context.Context, q querier, runID, actor st
 		return err
 	}
 	if n, _ := res.RowsAffected(); n > 0 {
+		if err := o.bump(ctx, q, runID); err != nil {
+			return err
+		}
 		return o.logRun(ctx, q, runID, actor, "generates the "+s.Name+" stream with seed "+s.Seed)
 	}
 	return nil
@@ -933,6 +999,14 @@ func (o *Orchestrator) ReportStatus(ctx context.Context, runID, name, instance s
 	if !slices.Contains(statuses, s.State) {
 		return refuse(http.StatusBadRequest, "a status is one of %s, not %q", strings.Join(statuses, ", "), s.State)
 	}
+	// Prepared and completed are said of a footprint: where records are issued, of this start's. A
+	// round from before it may have read, or declared, what this start does not have.
+	if settles := s.State == protocol.StatusPrepared || s.State == protocol.StatusCompleted; settles && o.issues() && s.Start != o.start {
+		if s.Start == "" {
+			return refuse(http.StatusBadRequest, "a %s status says which start of the orchestrator its round read the run from (%s)", s.State, protocol.StartHeader)
+		}
+		return refuse(http.StatusConflict, "the orchestrator started again since this round began: read the run, and run the round again")
+	}
 	return o.tx(ctx, func(tx *sql.Tx) error {
 		r, err := o.runRow(ctx, tx, runID)
 		if err != nil {
@@ -958,8 +1032,8 @@ func (o *Orchestrator) ReportStatus(ctx context.Context, runID, name, instance s
 		if s.State == protocol.StatusPrepared || s.State == protocol.StatusCompleted {
 			seen = s.FootprintVersion
 		}
-		if _, err := tx.ExecContext(ctx, `update run_dispatchers set state = ?, last_status = ?, evidence = ?, detail = ?, last_report_at = ?, footprint_version = ?
-			where run_id = ? and name = ? and instance = ?`, state, s.State, s.Evidence, s.Detail, now, seen, runID, name, instance); err != nil {
+		if _, err := tx.ExecContext(ctx, `update run_dispatchers set state = ?, last_status = ?, evidence = ?, detail = ?, last_report_at = ?, footprint_version = ?, record_seq = max(record_seq, ?)
+			where run_id = ? and name = ? and instance = ?`, state, s.State, s.Evidence, s.Detail, now, seen, s.Record, runID, name, instance); err != nil {
 			return err
 		}
 		// Only changes are moments: instances report again on a cadence, and a journal full of
@@ -1021,39 +1095,15 @@ func (o *Orchestrator) ReportFootprint(ctx context.Context, runID, name, instanc
 		grew := false
 		now := millis(o.now())
 		for _, e := range rep.Entries {
-			if len(e.Identities) == 0 {
-				continue // a report that names nothing leaves nothing behind
-			}
-			packed := pack(e.Identities)
-			d := digest(packed)
-			// The latest time this reporter said these identities here, if it ever has.
-			var saidAs, saidBy sql.NullString
-			err := tx.QueryRowContext(ctx, `select resolution, coalesce(clean_by, '') from footprint_entries
-				where run_id = ? and dispatcher = ? and instance = ? and store = ? and locator = ? and digest = ?
-				order by id desc limit 1`, runID, name, instance, e.Store, e.Locator, d).Scan(&saidAs, &saidBy)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			said, err := o.say(ctx, tx, runID, name, instance, rep.Stream, e, now)
+			if err != nil {
 				return err
 			}
-			isNew := !saidAs.Valid
-			if !isNew && saidAs.String == e.Resolution && saidBy.String == e.CleanBy {
-				// The very same statement again, as a round that finds nothing new makes it:
-				// there is nothing to record.
+			if said == saidBefore {
 				continue
 			}
-			grew = grew || (isNew && e.Resolution == protocol.ResolutionExpected)
+			grew = grew || (said == saidNew && e.Resolution == protocol.ResolutionExpected)
 			if err := o.logRun(ctx, tx, runID, name+"/"+instance, describeEntry(e)); err != nil {
-				return err
-			}
-			var entryID int64
-			if err := tx.QueryRowContext(ctx, `insert into footprint_entries (run_id, dispatcher, instance, store, locator, resolution, clean_by, at, identity_count, digest)
-				values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) returning id`,
-				runID, name, instance, e.Store, e.Locator, e.Resolution, nullString(e.CleanBy), now, len(e.Identities), d).Scan(&entryID); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `insert into footprint_blobs (entry_id, identities) values (?, ?)`, entryID, packed); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `update runs set claims = claims + ? where id = ?`, len(e.Identities), runID); err != nil {
 				return err
 			}
 		}
@@ -1061,6 +1111,19 @@ func (o *Orchestrator) ReportFootprint(ctx context.Context, runID, name, instanc
 		if grew {
 			if _, err := tx.ExecContext(ctx, `update runs set footprint_updated_at = ?, footprint_version = footprint_version + 1 where id = ?`, now, runID); err != nil {
 				return err
+			}
+			// What the suite declares goes into the run's record, but for what it declares from a
+			// stream whose source is there already.
+			if suite && o.issues() {
+				covered, err := sourced(ctx, tx, runID, rep)
+				if err != nil {
+					return err
+				}
+				if !covered {
+					if err := o.bump(ctx, tx, runID); err != nil {
+						return err
+					}
+				}
 			}
 			// Everyone, the reporter included: an instance settles by running again and finding
 			// nothing left to add, so the notification it causes is the one it needs.
@@ -1077,6 +1140,77 @@ func (o *Orchestrator) ReportFootprint(ctx context.Context, runID, name, instanc
 		}
 		return o.maybeClose(ctx, tx, runID)
 	})
+}
+
+// What say found of a statement: made before, the same; made of these identities before, but
+// otherwise; or new.
+const (
+	saidBefore = iota
+	saidOtherwise
+	saidNew
+)
+
+// say records one footprint statement, unless its reporter said the very same last time.
+func (o *Orchestrator) say(ctx context.Context, tx *sql.Tx, runID, name, instance, stream string, e protocol.FootprintEntry, now int64) (int, error) {
+	if len(e.Identities) == 0 {
+		return saidBefore, nil // a report that names nothing leaves nothing behind
+	}
+	packed := pack(e.Identities)
+	d := digest(packed)
+	// The latest time this reporter said these identities here, if it ever has.
+	var saidAs, saidBy sql.NullString
+	var saidIn int64
+	err := tx.QueryRowContext(ctx, `select id, resolution, coalesce(clean_by, '') from footprint_entries
+		where run_id = ? and dispatcher = ? and instance = ? and store = ? and locator = ? and digest = ?
+		order by id desc limit 1`, runID, name, instance, e.Store, e.Locator, d).Scan(&saidIn, &saidAs, &saidBy)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	said := saidNew
+	if saidAs.Valid {
+		turned := false
+		if saidAs.String == e.Resolution && saidBy.String == e.CleanBy {
+			if turned, err = o.turned(ctx, tx, runID, name, instance, e, saidIn); err != nil {
+				return 0, err
+			}
+		}
+		if saidAs.String == e.Resolution && saidBy.String == e.CleanBy && !turned {
+			// The very same statement again, as a round that finds nothing new makes it: there is
+			// nothing to record, unless it names a stream that a record's copy of it did not.
+			if stream != "" {
+				_, err = tx.ExecContext(ctx, `update footprint_entries set stream = ? where run_id = ? and dispatcher = ? and instance = ? and store = ? and locator = ? and digest = ? and stream is null`,
+					stream, runID, name, instance, e.Store, e.Locator, d)
+			}
+			return saidBefore, err
+		}
+		said = saidOtherwise
+	}
+	var entryID int64
+	if err := tx.QueryRowContext(ctx, `insert into footprint_entries (run_id, dispatcher, instance, store, locator, resolution, clean_by, at, identity_count, digest, stream)
+		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) returning id`,
+		runID, name, instance, e.Store, e.Locator, e.Resolution, nullString(e.CleanBy), now, len(e.Identities), d, nullString(stream)).Scan(&entryID); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `insert into footprint_blobs (entry_id, identities) values (?, ?)`, entryID, packed); err != nil {
+		return 0, err
+	}
+	_, err = tx.ExecContext(ctx, `update runs set claims = claims + ? where id = ?`, len(e.Identities), runID)
+	return said, err
+}
+
+// turned says whether a reporter has since said the opposite, of a statement it made in the entry in:
+// that it removed something at that place it had declared, or declared something it had removed. The
+// reports it did so in need not hold the same identities as the statement does, so the statement is
+// recorded again. Only a run put together again in its cleanup goes back and forth: its instances
+// prepare after they have cleaned up (ADR 0029).
+func (o *Orchestrator) turned(ctx context.Context, q querier, runID, name, instance string, e protocol.FootprintEntry, in int64) (bool, error) {
+	var yes bool
+	err := q.QueryRowContext(ctx, `select case when exists (select 1 from runs where id = ? and restored = 1 and state = ?)
+		then exists (select 1 from footprint_entries indexed by footprint_said
+			where run_id = ? and dispatcher = ? and instance = ? and store = ? and locator = ? and id > ? and (resolution = ?) != ?)
+		else 0 end`, runID, protocol.StateCleanup, runID, name, instance, e.Store, e.Locator, in,
+		protocol.ResolutionExpected, e.Resolution == protocol.ResolutionExpected).Scan(&yes)
+	return yes, err
 }
 
 func describeEntry(e protocol.FootprintEntry) string {
@@ -1118,6 +1252,10 @@ func (o *Orchestrator) maybeClose(ctx context.Context, q querier, runID string) 
 	if n, _ := res.RowsAffected(); n == 0 {
 		return nil
 	}
+	o.recordsHeld.drop(runID)
+	if err := o.sayLost(ctx, q, runID); err != nil {
+		return err
+	}
 	claims := fmt.Sprintf("%d %s claimed", r.claims, plural(r.claims, "identity", "identities"))
 	switch {
 	case len(ds) == 0:
@@ -1133,10 +1271,11 @@ func (o *Orchestrator) maybeClose(ctx context.Context, q querier, runID string) 
 }
 
 // closable says whether a run in cleanup may close: every instance on it completed, on the
-// footprint as it is, or is unreachable.
+// footprint as it is, or is unreachable. A run put together again stays open for what it came back
+// without: an instance's declarations, or a stream only its project can generate (ADR 0029).
 func (o *Orchestrator) closable(ctx context.Context, q querier, runID string) (*runRow, []runDispatcherRow, bool, error) {
 	r, err := o.runRow(ctx, q, runID)
-	if err != nil || r.state != protocol.StateCleanup {
+	if err != nil || r.state != protocol.StateCleanup || r.restoring != restoringNot {
 		return nil, nil, false, err
 	}
 	ds, err := o.runDispatchers(ctx, q, runID)
@@ -1150,8 +1289,12 @@ func (o *Orchestrator) closable(ctx context.Context, q querier, runID string) (*
 		if d.state == protocol.InstanceCompleted && d.footprintVersion < r.footprintVersion {
 			return nil, nil, false, nil // it completed before something new was declared
 		}
+		if d.awaited {
+			return nil, nil, false, nil // what it declared was lost: the run is there for it to come back to
+		}
 	}
-	return r, ds, true, nil
+	missing, err := o.missingStreams(ctx, q, r)
+	return r, ds, err == nil && len(missing) == 0, err
 }
 
 func plural(n int64, one, many string) string {
@@ -1310,7 +1453,11 @@ func (o *Orchestrator) FootprintPage(ctx context.Context, runID string, after, u
 	if last > 0 {
 		page.Next = &last
 	}
-	return page, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Read after the reports: the record's number moves with what it has to cover.
+	return page, o.ro.QueryRowContext(ctx, `select record_seq from runs where id = ?`, runID).Scan(&page.Record)
 }
 
 // Claims settles a run's footprint in memory: who claims what, after supersession. A later

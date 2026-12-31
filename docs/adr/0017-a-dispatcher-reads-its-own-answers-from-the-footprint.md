@@ -1,6 +1,6 @@
 # 0017: A dispatcher reads its own answers from the footprint
 
-- Status: Accepted
+- Status: Accepted, amended by [0029](0029-runs-outlive-the-orchestrators-storage.md): a dispatcher keeps its runs' records in memory, for an orchestrator that loses them
 - Date: 2026-11-01
 
 ## Context

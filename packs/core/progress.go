@@ -87,7 +87,7 @@ func (r *Run) progress() protocol.Progress {
 // report sends the run's progress until ctx ends: when it changes, and at least every
 // progressKeepAlive. A failed send waits for the next.
 func (r *Run) report(ctx context.Context) {
-	defer r.beats.Done()
+	defer r.reports.Done()
 	t := time.NewTicker(r.settings.progress)
 	defer t.Stop()
 	var last []byte
@@ -117,7 +117,7 @@ func (r *Run) report(ctx context.Context) {
 func (r *Run) reportFinal(ctx context.Context) {
 	p := r.progress()
 	p.Status, p.Final = r.sc.Status(), true
-	err := throughRestarts(ctx, func() error { return r.client.SendProgress(ctx, r.id, p) })
+	err := r.call(ctx, func() error { return r.client.SendProgress(ctx, r.id, p) })
 	if err != nil && protocol.StatusOf(err) != http.StatusGone {
 		r.sc.Log("stormbreaker: could not send run %s's final progress: %v", r.id, err)
 	}

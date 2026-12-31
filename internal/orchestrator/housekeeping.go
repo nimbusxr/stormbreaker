@@ -6,14 +6,18 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nimbusxr/stormbreaker/protocol"
 )
 
 // Serve runs the orchestrator's clocks until ctx is done: notifications, readiness, leases,
-// closing and retention.
+// closing and retention. It returns once every one has stopped, so that nothing uses the database
+// after it.
 func (o *Orchestrator) Serve(ctx context.Context) {
+	var clocks sync.WaitGroup
+	defer clocks.Wait()
 	tick := func(every time.Duration, what string, fn func(context.Context) error) {
 		t := time.NewTicker(every)
 		defer t.Stop()
@@ -28,19 +32,24 @@ func (o *Orchestrator) Serve(ctx context.Context) {
 			}
 		}
 	}
+	every := func(d time.Duration, what string, fn func(context.Context) error) {
+		clocks.Go(func() { tick(d, what, fn) })
+	}
 	// The write-ahead log goes back into the database here, once a second, rather than after
 	// every commit that finds it long: with readers always reading, a checkpoint after a commit
 	// rarely finishes, and every commit after it would try again, on the writer's time.
-	go tick(time.Second, "checkpoint", o.checkpoint)
-	go tick(2*time.Second, "readiness", o.EnforceReadiness)
-	go tick(5*time.Second, "leases", o.EnforceLeases)
+	every(time.Second, "checkpoint", o.checkpoint)
+	every(2*time.Second, "readiness", o.EnforceReadiness)
+	every(min(5*time.Second, o.cfg.Lease/3), "leases", o.EnforceLeases)
 	// Dispatcher instances' renewals are written together, once a second (ADR 0025).
-	go tick(time.Second, "lease renewals", o.flushLeases)
+	every(time.Second, "lease renewals", o.flushLeases)
+	// Runs being put together again move on (ADR 0029).
+	every(250*time.Millisecond, "restore", o.Restore)
 	// Progress nobody renewed goes (ADR 0027).
-	go tick(30*time.Second, "progress", o.sweepProgress)
+	every(30*time.Second, "progress", o.sweepProgress)
 	// Closing is the last thing a run waits on, so look often; it is one indexed read.
-	go tick(250*time.Millisecond, "close", o.CloseSettled)
-	go tick(time.Hour, "retention", func(ctx context.Context) error {
+	every(250*time.Millisecond, "close", o.CloseSettled)
+	every(time.Hour, "retention", func(ctx context.Context) error {
 		n, err := o.Prune(ctx)
 		if n > 0 {
 			o.log.Info("pruned closed runs past retention", "runs", n)
@@ -93,7 +102,7 @@ func (o *Orchestrator) EnforceReadiness(ctx context.Context) error {
 // unready is why an opened run fails its readiness gate now, or "" while it may still pass.
 func (o *Orchestrator) unready(ctx context.Context, q querier, id string) (*runRow, string, error) {
 	r, err := o.runRow(ctx, q, id)
-	if err != nil || r.state != protocol.StateOpened || r.failed || r.abandoned {
+	if err != nil || r.state != protocol.StateOpened || r.failed || r.abandoned || r.restoring == restoringStreams {
 		return nil, "", err
 	}
 	ds, err := o.runDispatchers(ctx, q, id)
@@ -101,15 +110,17 @@ func (o *Orchestrator) unready(ctx context.Context, q querier, id string) (*runR
 		return nil, "", err
 	}
 	now := millis(o.now())
-	deadline := r.openedAt + o.cfg.ReadinessTimeout.Milliseconds()
+	// A run put together again waits at its gate afresh.
+	since := max(r.openedAt, r.restoringSince.Int64)
+	deadline := since + o.cfg.ReadinessTimeout.Milliseconds()
 	for _, d := range ds {
 		if !d.required || d.state == protocol.InstancePrepared || d.state == protocol.InstanceCompleted {
 			continue
 		}
 		who := d.name + "/" + d.instance
-		lastSign := r.openedAt
+		lastSign := since
 		if d.lastReportAt.Valid {
-			lastSign = d.lastReportAt.Int64
+			lastSign = max(lastSign, d.lastReportAt.Int64)
 		}
 		// Silence counts from when this process started at the earliest: while it was down,
 		// nobody could report.
@@ -152,16 +163,15 @@ func detailOf(d runDispatcherRow) string {
 }
 
 // markLapsed makes unreachable the instances on unfinished runs whose leases have lapsed: they
-// scaled away or died, so no notification reaches them, and nothing should wait on them. A lease
-// that lapsed before this process started was not renewable while it was down; it counts only
-// once the instance has had a lease since then to renew it.
+// scaled away or died, so no notification reaches them, and nothing should wait on them. No lease
+// was renewable while the orchestrator was down, whether it lapsed meanwhile or is about to: none
+// counts until the instance has had a whole one since this process started.
 func (o *Orchestrator) markLapsed(ctx context.Context) error {
 	if err := o.flushLeases(ctx); err != nil {
 		return err
 	}
-	since, missing := int64(-1), true
 	if o.settling() {
-		since, missing = millis(o.started), false
+		return nil
 	}
 	type lapsed struct{ run, name, instance string }
 	find := func(q querier) ([]lapsed, error) {
@@ -169,8 +179,8 @@ func (o *Orchestrator) markLapsed(ctx context.Context) error {
 			join runs r on r.id = rd.run_id
 			left join dispatchers d on d.name = rd.name and d.instance = rd.instance
 			where r.state != ? and rd.state not in (?, ?)
-			and ((d.lease_expires_at is null and ?) or (d.lease_expires_at <= ? and d.lease_expires_at > ?))`,
-			protocol.StateClosed, protocol.InstanceCompleted, protocol.InstanceUnreachable, missing, millis(o.now()), since)
+			and ((d.lease_expires_at is null and coalesce(r.restoring_since, 0) <= ?) or d.lease_expires_at <= ?)`,
+			protocol.StateClosed, protocol.InstanceCompleted, protocol.InstanceUnreachable, millis(o.now().Add(-o.cfg.Lease)), millis(o.now()))
 		if err != nil {
 			return nil, err
 		}
@@ -248,7 +258,16 @@ func (o *Orchestrator) closeUnfinished(ctx context.Context) error {
 					open = append(open, d.name+"/"+d.instance)
 				}
 			}
-			res, err := tx.ExecContext(ctx, `update runs set state = ?, closed_at = ?, unfinished = 1, released = 1 where id = ? and state = ?`,
+			r, err := o.runRow(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+			missing, err := o.missingStreams(ctx, tx, r)
+			if err != nil {
+				return err
+			}
+			o.recordsHeld.drop(id)
+			res, err := tx.ExecContext(ctx, `update runs set state = ?, closed_at = ?, unfinished = 1, released = 1, restoring = 0 where id = ? and state = ?`,
 				protocol.StateClosed, millis(o.now()), id, protocol.StateCleanup)
 			if err != nil {
 				return err
@@ -256,8 +275,17 @@ func (o *Orchestrator) closeUnfinished(ctx context.Context) error {
 			if n, _ := res.RowsAffected(); n == 0 {
 				return nil
 			}
-			return o.logRun(ctx, tx, id, "orchestrator", fmt.Sprintf("cleanup has run %s, the cleanup deadline: the run closes unfinished. Not completed: %s; "+
-				"what they claimed is not answered for, and stays in the footprint for %s", o.cfg.CleanupDeadline, strings.Join(open, ", "), o.cfg.FootprintRetention))
+			text := fmt.Sprintf("cleanup has run %s, the cleanup deadline: the run closes unfinished", o.cfg.CleanupDeadline)
+			if len(open) > 0 {
+				text += fmt.Sprintf(". Not completed: %s; what they claimed is not answered for, and stays in the footprint for %s", strings.Join(open, ", "), o.cfg.FootprintRetention)
+			}
+			if len(missing) > 0 {
+				text += ". Never declared again: " + describeMissing(missing)
+			}
+			if err := o.logRun(ctx, tx, id, "orchestrator", text); err != nil {
+				return err
+			}
+			return o.sayLost(ctx, tx, id)
 		})
 		if err != nil {
 			return err
@@ -285,8 +313,8 @@ func (o *Orchestrator) EnforceLeases(ctx context.Context) error {
 		if err != nil || r.failed || r.abandoned || order[r.state] >= order[protocol.StateCleanup] {
 			return nil, err
 		}
-		// A lease that lapsed before this process started gets one lease to be renewed.
-		if r.leaseExpiresAt >= millis(o.now()) || (o.settling() && r.leaseExpiresAt <= millis(o.started)) {
+		// None lapses while this process settles: it could not be renewed before.
+		if r.leaseExpiresAt >= millis(o.now()) || o.settling() {
 			return nil, nil
 		}
 		return r, nil

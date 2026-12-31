@@ -17,6 +17,7 @@ import (
 type passes struct {
 	mu   sync.Mutex
 	runs map[string]*runPasses
+	over bool // the dispatcher is stopping: no more passes start
 	wg   sync.WaitGroup
 }
 
@@ -30,6 +31,10 @@ func newPasses() *passes { return &passes{runs: map[string]*runPasses{}} }
 // submit schedules a pass over a run, unless one is already waiting.
 func (p *passes) submit(runID string, pass func()) {
 	p.mu.Lock()
+	if p.over {
+		p.mu.Unlock()
+		return
+	}
 	rp, ok := p.runs[runID]
 	if !ok {
 		rp = &runPasses{}
@@ -66,6 +71,14 @@ func (p *passes) forget(runID string) {
 
 // wait waits for the passes under way.
 func (p *passes) wait() { p.wg.Wait() }
+
+// stop lets no more passes start, and waits for those under way.
+func (p *passes) stop() {
+	p.mu.Lock()
+	p.over = true
+	p.mu.Unlock()
+	p.wait()
+}
 
 // seen remembers the most recent event ids, to drop repeated notifications.
 type seen struct {

@@ -74,4 +74,4 @@ Binding a stream in a scenario lints it too, for streams up to `lintLimit` keys 
 
 ## Expression functions
 
-Pure expression functions that a team's own Go pack registers, with `streams.Register`, are available to every stream. A recorded function answers only from the committed pairings lock. Prefer derived identities: they need no function, so `stormbreaker streams` can always recompute them.
+Pure expression functions that a team's own Go pack registers, with `streams.Register`, are available to every stream. A recorded function answers only from the committed pairings lock. Prefer derived identities: they need no function, so `stormbreaker streams` can always recompute them, and so can an orchestrator that [lost its storage](/guides/deploy-the-orchestrator/#a-stream-that-calls-your-own-go-functions).

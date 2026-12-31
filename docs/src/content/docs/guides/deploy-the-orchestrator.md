@@ -1,6 +1,6 @@
 ---
 title: Deploy the orchestrator
-description: Run one orchestrator per shared environment, with its database on a volume sized to its runs, and a token for its API.
+description: Run one orchestrator per shared environment, with its database on a volume or on storage that can be lost, and a credential for each team.
 ---
 
 The orchestrator is the one stormbreaker service every environment needs. It holds:
@@ -9,7 +9,7 @@ The orchestrator is the one stormbreaker service every environment needs. It hol
 - each run's readiness gate, footprint and journal;
 - the notifications it sends.
 
-It is small: SQLite on a volume, one replica.
+It is small: SQLite, one replica.
 
 ## Run it
 
@@ -22,10 +22,10 @@ stormbreaker orchestrator serve --addr :8080 --db /data/orchestrator.db --token 
 Or [the image](/guides/install/#the-images), `ghcr.io/nimbusxr/stormbreaker-orchestrator`, which serves on 8080 and keeps its database in `/data`. In Kubernetes:
 
 - **Run one replica, with the `Recreate` strategy.** One database means one writer.
-- **Give it a persistent volume sized to its runs** ([below](#size-its-volume)). It stores identities and where they are, never payloads.
+- **Give it a persistent volume sized to its runs** ([below](#size-its-volume)), if the cluster has one to give. It stores identities and where they are, never payloads. If not, its pod's own disk will do, [with a record key](#on-storage-that-can-be-lost).
 - **Expose it to the suites and to the dispatchers.** It reaches the dispatchers at the callback URLs they register.
 
-The lab's manifest, `examples/lab/k8s/orchestrator.yaml`, is a starting point.
+The lab's manifests are a starting point: `examples/lab/k8s/orchestrator.yaml` with a volume, `examples/lab/k8s/ephemeral/orchestrator.yaml` without.
 
 ## Settings
 
@@ -44,7 +44,9 @@ Every flag has an environment variable:
 | `--cleanup-hold` | `STORMBREAKER_CLEANUP_HOLD` | `15m` | how long a run in cleanup keeps holding its group's dispatchers before other runs may open beside it |
 | `--cleanup-deadline` | `STORMBREAKER_CLEANUP_DEADLINE` | `24h` | how long a run may stay in cleanup before it closes unfinished, naming the instances that never completed |
 | `--footprint-retention` | `STORMBREAKER_FOOTPRINT_RETENTION` | `72h` | how long a closed run keeps its identities; its journal stays for `--retention` |
-| `--disk-reserve` | `STORMBREAKER_DISK_RESERVE` | `1GiB` | the room it keeps on its volume: below it, no new runs or declarations (`0` keeps none) |
+| `--disk-reserve` | `STORMBREAKER_DISK_RESERVE` | `1GiB` | the room it keeps on its volume: below it, no new runs or declarations (`0` keeps none). With `--store-limit`, a tenth of the limit if that is less |
+| `--store-limit` | `STORMBREAKER_STORE_LIMIT` | none | the most its database may take, where its volume does not say: a pod's own disk |
+| `--record-key` | `STORMBREAKER_RECORD_KEY` | none | a secret of at least 32 characters that seals the runs' records, so runs survive the loss of the database ([below](#on-storage-that-can-be-lost)) |
 
 Size `--readiness-timeout` to your largest run: sixty million identities took under 2.5 minutes on 2 CPUs ([scale](/explanations/scale/#sizing)). Give it credentials: without any, anyone who can reach it can use its API, and it says so in its log.
 
@@ -84,7 +86,102 @@ The volume holds the identities of every run closed within `--footprint-retentio
 
 **Below the reserve, it takes no new runs and no declarations**, and answers `507`. Removals, statuses and closing always go through, so cleanup is never what a full disk stops. Alert before it gets there: on `stormbreaker_volume_free_bytes` against `stormbreaker_volume_reserve_bytes`.
 
-**Back it up** with SQLite's online backup, or by streaming its write-ahead log to object storage (Litestream does this). Copying the file under a running orchestrator is not a backup.
+**Back it up** with SQLite's online backup, or by streaming its write-ahead log [to a bucket](#keep-a-copy-in-a-bucket). Copying the file under a running orchestrator is not a backup.
+
+## On storage that can be lost
+
+On its pod's own disk, the database goes with the pod: at every upgrade, drained node or eviction. A volume restored from a backup is older than what the orchestrator had answered for. Give it a record key, and its open runs survive both:
+
+```yaml
+env:
+  - name: STORMBREAKER_RECORD_KEY
+    valueFrom: {secretKeyRef: {name: orchestrator, key: record-key}} # openssl rand -hex 32
+  - {name: STORMBREAKER_STORE_LIMIT, value: 9GiB}                    # below the volume's sizeLimit
+volumes:
+  - name: data
+    emptyDir: {sizeLimit: 10Gi}
+```
+
+Each run's suite and dispatchers then keep the run's **record**, sealed with the key: what it takes to put the run together again. No traffic flows until every required dispatcher holds it. When the orchestrator comes back without the run, they hand the record back, and it carries on: it generates the run's identities from their streams again, has every dispatcher declare again, and only then lets the run's cleanup go on. A run of 60 million identities was whole again in 53 seconds on 4 cores, from a record of 769 bytes.
+
+| | On a volume | On a pod's disk, with a record key |
+|---|---|---|
+| Open runs, when the pod is replaced | carry on | carry on |
+| Closed runs and their journals | kept | lost; each suite's report has its run's journal |
+| New runs, after a start | at once | after one `--lease` (30 s), while the runs it lost come back |
+| What can lose a run | losing the volume | losing the orchestrator, the run's suite and every dispatcher on it, all at once |
+
+**A dispatcher that is slow to come back is waited for.** The others clean up after two minutes without it, and the run stays open: when it is back, however much later, it declares again what it had and cleans it up. That lasts until the cleanup deadline (`--cleanup-deadline`, 24 h), and after `--cleanup-hold` other runs may open meanwhile.
+
+**If they do all go at once**, the run's suite left its record in `.axx/stormbreaker`, beside its `axx.yaml`. Keep that directory when a CI job fails. Once the dispatchers are back, the run is cleaned up from it:
+
+```sh
+stormbreaker runs restore .axx/stormbreaker/run-1f3a9c20.record.json
+```
+
+Know this before you rely on it:
+
+- **Set the key once every dispatcher is upgraded.** With a record key, the orchestrator refuses a dispatcher too old to keep records.
+- **Keep the key.** Records sealed with another do not open. Change it when no run is open.
+- **Set `--store-limit` below the disk's limit.** A pod's disk looks as large as its node's, and the node evicts a pod that takes more than its share.
+- **Streams that call your own Go functions** take one step of yours if their suite is gone too ([below](#a-stream-that-calls-your-own-go-functions)).
+
+A record key does no harm on a volume, where it covers the volume's loss and a restored backup. See [ADR 0029](https://github.com/nimbusxr/stormbreaker/blob/main/docs/adr/0029-runs-outlive-the-orchestrators-storage.md).
+
+### A stream that calls your own Go functions
+
+The orchestrator does not have the functions, so it cannot generate such a stream again. While the run's suite is there, the suite declares it again itself. A stream of a few tens of thousands of identities comes back either way, as they fit in the run's record.
+
+A larger one, whose suite is gone, only its project can generate. The run cleans up everything else and stays open for it, and its journal says what to run:
+
+```sh
+axx stormbreaker restore run-1f3a9c20
+```
+
+Run it in the test project, **at the commit the suite ran at**, within the cleanup deadline. It generates the stream with the project's own functions, checks that it is the one the suite declared, and declares it; the dispatchers then clean up after it. If the files, or what the functions return, have changed since, it says so and declares nothing.
+
+If the orchestrator does not have the run at all, give the command the run's record file in place of its id. It does what `stormbreaker runs restore` does first.
+
+If nobody runs it in time, the run closes `unfinished`, and its journal says how many identities were left, and where.
+
+### Keep a copy in a bucket
+
+With a bucket, a pod's disk keeps its history too. [Litestream](https://litestream.io) runs beside the orchestrator and streams its database there about once a second. When a pod starts with an empty disk, an init container restores the copy first:
+
+```yaml
+initContainers:
+  - name: restore
+    image: litestream/litestream:0.5.21
+    args: [restore, -if-db-not-exists, -if-replica-exists, /data/orchestrator.db]
+    securityContext: {runAsUser: 1001, runAsGroup: 0} # the orchestrator's: it writes what this restores
+    volumeMounts:
+      - {name: data, mountPath: /data}
+      - {name: litestream, mountPath: /etc/litestream.yml, subPath: litestream.yml}
+containers:
+  - name: litestream # beside the orchestrator
+    image: litestream/litestream:0.5.21
+    args: [replicate]
+    securityContext: {runAsUser: 1001, runAsGroup: 0}
+    volumeMounts:
+      - {name: data, mountPath: /data}
+      - {name: litestream, mountPath: /etc/litestream.yml, subPath: litestream.yml}
+```
+
+Both need the bucket's credentials: `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` from a secret, or the pod's own identity.
+
+```yaml title="litestream.yml"
+dbs:
+  - path: /data/orchestrator.db
+    replica:
+      url: s3://your-bucket/orchestrator
+```
+
+**Set a record key as well.** The copy is about a second behind: what the orchestrator answered for in that second is not in it. The runs' records bring it back.
+
+Tested with Litestream 0.5.21, copying to a directory in the bucket's place, under 480 reports of 5,000 identities a second. Killed at full load, the copy was whole and missed the last 1.1 seconds. Meanwhile:
+
+- the orchestrator took about a quarter fewer reports, and its slowest write took just under a second;
+- the write-ahead log reached 485 MB. It counts toward `--store-limit`, and Litestream's own files beside the database do not: leave room for them between that limit and the disk's.
 
 ## Watch it
 
@@ -94,6 +191,8 @@ The volume holds the identities of every run closed within `--footprint-retentio
 - `stormbreaker_runs_unfinished` growing: a cleanup ran past its deadline, and its journal says who did not finish;
 - `stormbreaker_notifications{status="exhausted"}` growing: notifications are not reaching an instance, which stays on its runs only while it still reports through the event feed;
 - `stormbreaker_dispatcher_instances{lease="lapsed"}` growing: registrations that went away;
+- `stormbreaker_runs_awaiting` above zero for more than a few minutes: a run that was put together again waits for a dispatcher to come back, or for [its project to generate a stream](#a-stream-that-calls-your-own-go-functions), and its journal says which;
+- `stormbreaker_runs_restoring` above zero for longer than a cleanup takes: a dispatcher of a run being put together again is blocked, or its `Prepare` fails;
 - `stormbreaker_volume_free_bytes` nearing `stormbreaker_volume_reserve_bytes`;
 - `rate(stormbreaker_writer_busy_seconds_total[5m])` above 0.7: its one writer is busy 70% of the time and requests start to queue for it. Add CPU or faster storage ([scale](/explanations/scale/#what-limits-it)).
 

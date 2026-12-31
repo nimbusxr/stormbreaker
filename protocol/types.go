@@ -4,7 +4,11 @@
 package protocol
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -32,7 +36,16 @@ const (
 	EventCleanupReady     = "run.cleanup-ready"
 	EventFailed           = "run.failed"
 	EventAbandoned        = "run.abandoned"
+	// EventRestored says the orchestrator has a run back that it lost, or is about to check again
+	// after it started; EventRecordUpdated that the run's record changed (ADR 0029).
+	EventRestored      = "run.restored"
+	EventRecordUpdated = "run.record-updated"
 )
+
+// StartHeader is on every response of the orchestrator: an id it makes each time it starts. A party
+// that sees it change knows the orchestrator may have lost its storage, or gone back to an older copy
+// of it: it registers again, hands back the records it holds, and runs its rounds again (ADR 0029).
+const StartHeader = "Stormbreaker-Start"
 
 // States of one dispatcher instance on a run.
 const (
@@ -89,6 +102,9 @@ type Registration struct {
 	Secret      string `json:"secret"`
 	// Protocol is the protocol version the dispatcher speaks: Version. The client sets it.
 	Protocol int `json:"protocol"`
+	// Records says the dispatcher keeps the records of the runs it is on, and hands them back to an
+	// orchestrator that lost them. One that issues records refuses a dispatcher that does not.
+	Records bool `json:"records,omitempty"`
 }
 
 // Dispatcher is a registered dispatcher instance. Its secret is never returned.
@@ -139,6 +155,11 @@ type RunDispatcher struct {
 	// FootprintVersion is the footprint version the instance's last prepared or completed round
 	// began from.
 	FootprintVersion int64 `json:"footprintVersion"`
+	// Record is the latest of the run's records the instance has said it holds.
+	Record int64 `json:"record,omitempty"`
+	// Awaited is whether the run, put together again from its record, stays open for this instance to
+	// come back: what it declared went with the orchestrator's storage.
+	Awaited bool `json:"awaited,omitempty"`
 }
 
 // Run is a run as the orchestrator holds it, without its footprint (read that a page at a time).
@@ -174,8 +195,102 @@ type Run struct {
 	// dispatcher a run holds (ADR 0015).
 	Holds bool `json:"holds"`
 	// Unfinished is whether the run closed at the orchestrator's cleanup deadline, with instances
-	// that never completed: what they claimed is not answered for (ADR 0023).
+	// that never completed: what they claimed is not answered for (ADR 0023). A run that came back
+	// from its record without identities only its suite could declare again is unfinished too.
 	Unfinished bool `json:"unfinished"`
+	// Record numbers the run's record as it is now; it changes whenever the record does. Zero when the
+	// orchestrator issues none (ADR 0029).
+	Record int64 `json:"record,omitempty"`
+	// Restoring is whether the orchestrator is putting the run together again, after it started or
+	// lost it: every instance on it runs prepare rounds, whatever State says, and it moves on when
+	// they have all settled.
+	Restoring bool `json:"restoring,omitempty"`
+	// Restored is whether the run has been through that: its prepare rounds may run while its traffic
+	// flows, or after it.
+	Restored bool `json:"restored,omitempty"`
+	// Missing are the streams a restored run stays open for, that only its project can generate again.
+	Missing []MissingStream `json:"missing,omitempty"`
+	// Start is the start of the orchestrator that answered: StartHeader. The client sets it.
+	Start string `json:"-"`
+}
+
+// RunRecord is what a run is put together again from, if the orchestrator loses it: its streams as
+// they were declared, their seeds, its window, and the identities declared by hand. The orchestrator
+// seals it, so whoever holds it can neither read nor change it, only hand it back (ADR 0029).
+type RunRecord struct {
+	RunID string `json:"runId"`
+	// Seq is the run's Record when it was issued.
+	Seq    int64  `json:"seq"`
+	Sealed []byte `json:"sealed"`
+	// By is who hands it back, for the run's journal: "tracking/shared", say.
+	By string `json:"by,omitempty"`
+	// Start is the start of the orchestrator that issued it: StartHeader. The client sets it.
+	Start string `json:"-"`
+}
+
+// StreamSource is what a stream is generated from, with where the suite declared its identities and how
+// many there are: with it in the run's record, the orchestrator can declare them again itself.
+type StreamSource struct {
+	// Definition is the stream's *.stream.yaml, and Files the fixture factory's specs under the
+	// fixtures directory, by their path in it.
+	Definition string            `json:"definition"`
+	Files      map[string]string `json:"files"`
+	Store      string            `json:"store"`
+	Locator    string            `json:"locator"`
+	// Identities is how many there are, once every one is declared. A suite sends the source before it
+	// declares the first, with 0: from then on the run's record covers them.
+	Identities int64 `json:"identities"`
+	// Batch is how many identities each report of the stream carries, but for its last.
+	Batch int `json:"batch,omitempty"`
+	// First is FirstOf the stream's first report, once it is declared: whoever generates the stream
+	// again knows from it, before declaring anything, whether it generates the same.
+	First string `json:"first,omitempty"`
+}
+
+// Digest is the SHA-256 of what the stream is generated from, its definition and files, whichever way
+// a checkout ends their lines.
+func (s StreamSource) Digest() string {
+	unix := func(text string) string { return strings.ReplaceAll(text, "\r\n", "\n") }
+	files := make(map[string]string, len(s.Files))
+	for name, text := range s.Files {
+		files[name] = unix(text)
+	}
+	b, _ := json.Marshal(struct { // strings alone: it cannot fail
+		Definition string            `json:"definition"`
+		Files      map[string]string `json:"files"`
+	}{unix(s.Definition), files})
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// FirstOf is the SHA-256 of a report's identities, one a line.
+func FirstOf(identities []string) string {
+	sum := sha256.Sum256([]byte(strings.Join(identities, "\n")))
+	return hex.EncodeToString(sum[:])
+}
+
+// MissingStream is a stream of a restored run whose identities did not all come back, and that only
+// its project can generate again: its fixtures call functions the orchestrator does not have.
+type MissingStream struct {
+	Stream  string `json:"stream"`
+	Seed    string `json:"seed"`
+	Store   string `json:"store"`
+	Locator string `json:"locator"`
+	// Identities is how many there are in all, or 0 where the orchestrator was lost before the suite
+	// had declared them all.
+	Identities int64 `json:"identities"`
+	Batch      int   `json:"batch"`
+	// Digest is the StreamSource's, and First its First.
+	Digest string `json:"digest"`
+	First  string `json:"first,omitempty"`
+}
+
+// StreamKept says whether the orchestrator can generate a stream again from its source, and why not.
+// It generates the first of the suite's reports to find out. For one it cannot, the run's record
+// holds the identities themselves while they are few; past that only the suite can declare them again.
+type StreamKept struct {
+	Regenerates bool   `json:"regenerates"`
+	Why         string `json:"why,omitempty"`
 }
 
 // Done reports whether the run has finished: closed, its footprint answered for.
@@ -235,6 +350,11 @@ type Status struct {
 	// began: read the run, then run the round. Prepared and completed need it; a round reported
 	// on a version the footprint has since passed counts for nothing.
 	FootprintVersion int64 `json:"footprintVersion,omitempty"`
+	// Start is the start of the orchestrator the round read the run from (Run.Start), and Record the
+	// run's record the instance holds. An orchestrator that issues records refuses a prepared or
+	// completed status from before it started: it may not have what the round read.
+	Start  string `json:"start,omitempty"`
+	Record int64  `json:"record,omitempty"`
 }
 
 // FootprintEntry claims identities at a place: a store, and where in it (a table, a topic, a
@@ -251,6 +371,9 @@ type FootprintEntry struct {
 // reporter last reported.
 type FootprintReport struct {
 	Entries []FootprintEntry `json:"entries"`
+	// Stream names the stream the suite's identities come from, when they come from one: the run's
+	// record then holds the stream rather than its identities.
+	Stream string `json:"stream,omitempty"`
 }
 
 // FootprintResult is what the orchestrator says of a footprint report: whether it grew the
@@ -293,6 +416,12 @@ type FootprintPage struct {
 	Reports []Report `json:"reports"`
 	Next    *int64   `json:"next"`
 	Until   int64    `json:"until"`
+	// Record is the number of the run's record that covers what is on the page, or 0 where the
+	// orchestrator issues none. A dispatcher holds that one before its hook sees the page.
+	Record int64 `json:"record,omitempty"`
+	// Start is the start of the orchestrator that answered: StartHeader. A walk whose pages come from
+	// two starts has not read one footprint. The client sets it.
+	Start string `json:"-"`
 }
 
 // FootprintFilter narrows a walk of the footprint to the reports a hook reads (ADR 0024): those of

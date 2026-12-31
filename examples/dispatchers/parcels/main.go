@@ -38,6 +38,21 @@ func admin(ctx context.Context, method, url string) (int, error) {
 	return resp.StatusCode, nil
 }
 
+// put upserts a parcel. In a run the orchestrator put together again, the suite may have registered it
+// already: one that is there is left as it is.
+func put(ctx context.Context, parcel string, restored bool) error {
+	if restored {
+		if code, err := admin(ctx, http.MethodGet, parcel); err != nil || code == http.StatusOK {
+			return err
+		}
+	}
+	code, err := admin(ctx, http.MethodPut, parcel)
+	if err == nil && code/100 != 2 {
+		err = fmt.Errorf("it answered %d", code)
+	}
+	return err
+}
+
 func main() {
 	base := strings.TrimRight(os.Getenv("PARCELS_ADMIN_URL"), "/")
 	// The service the suite sends to, as the suite names it (its store in the footprint).
@@ -58,12 +73,8 @@ func main() {
 				if err != nil {
 					return err
 				}
-				code, err := admin(ctx, http.MethodPut, base+"/parcels/"+c.Identity)
-				if err != nil {
+				if err := put(ctx, base+"/parcels/"+c.Identity, run.Restored); err != nil {
 					return fmt.Errorf("prepare parcel %s through the admin door: %w", c.Identity, err)
-				}
-				if code/100 != 2 {
-					return fmt.Errorf("prepare parcel %s through the admin door: it answered %d", c.Identity, code)
 				}
 				if err := declare(sdk.Entry{Store: store, Locator: region, Identities: []string{c.Identity}}); err != nil {
 					return err

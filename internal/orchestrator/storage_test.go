@@ -121,3 +121,41 @@ func TestTheListOfRunsIsNewestFirstAndFiltered(t *testing.T) {
 	}
 	e.expect(http.StatusBadRequest, http.MethodGet, "/runs?limit=0", nil)
 }
+
+// A pod's own disk looks as large as its node's: the store's limit is what stops it before the node
+// evicts the pod, and it leaves cleanup its room.
+func TestTheStoreStaysWithinItsLimit(t *testing.T) {
+	e := newEnv(t, func(c *Config) { c.StoreLimit = 4 << 20 })
+	if e.o.cfg.DiskReserve != (4<<20)/10 {
+		t.Errorf("the reserve of a store limited to 4 MiB is %d", e.o.cfg.DiskReserve)
+	}
+	e.register("delivery", "parcels/east")
+	run := e.open("delivery", "parcels")
+	var last []string
+	refused := false
+	for i := range 200 {
+		ids := make([]string, 5000)
+		for j := range ids {
+			ids[j] = fmt.Sprintf("parcel-%032x", uint64(i*5000+j)*0x9E3779B97F4A7C15)
+		}
+		rec := e.call(http.MethodPost, "/runs/"+run.ID+"/footprint/parcels?instance=east", protocol.FootprintReport{Entries: []protocol.FootprintEntry{expected("db", "parcels", ids...)}})
+		if rec.Code == http.StatusInsufficientStorage {
+			refused = true
+			break
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("report %d: %d %s", i, rec.Code, rec.Body)
+		}
+		last = ids
+	}
+	if !refused {
+		t.Fatal("the store grew past its limit")
+	}
+	if free, ok := e.o.room(); !ok || free > 4<<20 {
+		t.Errorf("room for %d more, %v", free, ok)
+	}
+	e.footprint(run.ID, "parcels/east", removed("db", "parcels", last...))
+	if _, err := Open(t.Context(), Config{DB: ":memory:", StoreLimit: 1 << 20, DiskReserve: 1 << 20}); err == nil {
+		t.Error("a reserve as large as the limit was taken")
+	}
+}

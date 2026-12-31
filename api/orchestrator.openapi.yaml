@@ -16,6 +16,12 @@ info:
 
     The orchestrator never blocks traffic itself: the readiness gate is a fact the suite reads.
     Every transition is recorded before it is notified, and every operation is idempotent.
+
+    Every response carries a `Stormbreaker-Start` header: an id the orchestrator makes each time it
+    starts. Where the orchestrator issues run records (it has a record key), its storage may be one
+    that is lost. A party that sees the header change registers and joins its groups again, reads
+    the event feed from 0, hands back the records it holds (`PUT /runs/{id}/record`), and runs its
+    rounds again (ADR 0029).
   license:
     name: Apache-2.0
     identifier: Apache-2.0
@@ -248,6 +254,9 @@ paths:
         hold. A run whose group is held, or shares a dispatcher with a group that is, is refused
         with 409, and the problem's conflictsWith names the run it would overlap. Try again once
         that run no longer holds (its holds is false).
+
+        An orchestrator that issues run records takes no new runs for one lease after it starts, and
+        answers 503 meanwhile: a run it lost may still hold these dispatchers (ADR 0029).
       requestBody:
         required: true
         content:
@@ -264,6 +273,7 @@ paths:
         "403": {$ref: "#/components/responses/Problem"}
         "409": {$ref: "#/components/responses/Problem"}
         "422": {$ref: "#/components/responses/Problem"}
+        "503": {$ref: "#/components/responses/Problem"}
         "507": {$ref: "#/components/responses/Problem"}
 
   /runs/{id}:
@@ -384,6 +394,90 @@ paths:
         "403": {$ref: "#/components/responses/Problem"}
         "404": {$ref: "#/components/responses/Problem"}
 
+  /runs/{id}/streams/{stream}/source:
+    parameters:
+      - $ref: "#/components/parameters/run"
+      - name: stream
+        in: path
+        required: true
+        schema: {type: string}
+    put:
+      tags: [runs]
+      operationId: setStreamSource
+      summary: Give what a stream is generated from, for the run's record.
+      description: |
+        Sent before the suite declares the stream's first identity at a place, and again once it has
+        declared them all, in reports that name the stream. The orchestrator generates the first of
+        those reports itself and compares: a stream it can generate goes into the run's record as its
+        source, and the orchestrator declares its identities again should it lose them. For one it
+        cannot, the record holds the identities while they are few; past that, only the suite, or the
+        project it is from, can declare them again (ADR 0029).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/StreamSource"}
+      responses:
+        "200":
+          description: Whether the orchestrator can generate the stream.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/StreamKept"}
+        "400": {$ref: "#/components/responses/Problem"}
+        "401": {$ref: "#/components/responses/Problem"}
+        "403": {$ref: "#/components/responses/Problem"}
+        "404": {$ref: "#/components/responses/Problem"}
+        "409": {$ref: "#/components/responses/Problem"}
+
+  /runs/{id}/record:
+    parameters:
+      - $ref: "#/components/parameters/run"
+    get:
+      tags: [runs]
+      operationId: getRecord
+      summary: The run's record, sealed.
+      description: |
+        What the run is put together again from, should the orchestrator lose it (ADR 0029). The run's
+        `record` numbers it: whoever keeps one reads it again when that changes. 404 also where the
+        orchestrator issues none, and 410 for a run that has closed.
+      responses:
+        "200":
+          description: The record.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/RunRecord"}
+        "401": {$ref: "#/components/responses/Problem"}
+        "404": {$ref: "#/components/responses/Problem"}
+        "410": {$ref: "#/components/responses/Problem"}
+    put:
+      tags: [runs]
+      operationId: restoreRun
+      summary: Hand a run's record back.
+      description: |
+        The orchestrator puts together what it is missing of the run: all of it, or what an older copy
+        of its storage does not have. It only adds, and moves the run forward, so the suite and every
+        dispatcher can hand theirs back, in any order, any number of times. A run it has whole is
+        left as it is.
+
+        410 says to drop the record: the orchestrator issues none, or the run is past its retention.
+        422 says it does not open with this orchestrator's record key.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/RunRecord"}
+      responses:
+        "200":
+          description: The run as it is now.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Run"}
+        "400": {$ref: "#/components/responses/Problem"}
+        "401": {$ref: "#/components/responses/Problem"}
+        "403": {$ref: "#/components/responses/Problem"}
+        "410": {$ref: "#/components/responses/Problem"}
+        "422": {$ref: "#/components/responses/Problem"}
+
   /runs/{id}/dispatchers/{name}/status:
     parameters:
       - $ref: "#/components/parameters/run"
@@ -412,6 +506,7 @@ paths:
         "401": {$ref: "#/components/responses/Problem"}
         "403": {$ref: "#/components/responses/Problem"}
         "404": {$ref: "#/components/responses/Problem"}
+        "409": {$ref: "#/components/responses/Problem"}
 
   /runs/{id}/footprint/{name}:
     parameters:
@@ -689,6 +784,11 @@ components:
           writeOnly: true
           pattern: "^whsec_"
           description: Signs the notifications. "whsec_" and the key in base64 (Standard Webhooks).
+        records:
+          type: boolean
+          description: >-
+            The dispatcher keeps the records of the runs it is on, and hands them back. An orchestrator
+            that issues records refuses one that does not with 422 (ADR 0029).
 
     Dispatcher:
       type: object
@@ -771,6 +871,63 @@ components:
         name: {type: string, minLength: 1}
         seed: {type: string}
 
+    StreamSource:
+      type: object
+      description: What a stream is generated from, and where the suite declared its identities.
+      required: [definition, files, store, locator, identities]
+      properties:
+        definition: {type: string, minLength: 1, description: "The stream's *.stream.yaml."}
+        files:
+          type: object
+          description: The fixture factory's specs under the fixtures directory, by their path in it.
+          additionalProperties: {type: string}
+        store: {type: string, minLength: 1}
+        locator: {type: string, minLength: 1}
+        identities: {type: integer, format: int64, minimum: 0, description: "How many the suite declared there; 0 before it declares the first, so that the run's record covers them from then on."}
+        batch: {type: integer, minimum: 0, description: "How many identities each report of the stream carries, but for its last."}
+        first: {type: string, description: "The SHA-256, in hex, of the stream's first report, one identity a line. Whoever generates the stream again compares it with theirs."}
+
+    MissingStream:
+      type: object
+      description: |
+        A stream of a restored run whose identities did not all come back, and that only the project it
+        is from can generate again: its fixtures call functions the orchestrator does not have. The
+        project declares it as the run's suite did, in reports that name it, and then gives its source;
+        `axx stormbreaker restore` does that.
+      required: [stream, seed, store, locator, identities, batch, digest]
+      properties:
+        stream: {type: string}
+        seed: {type: string}
+        store: {type: string}
+        locator: {type: string}
+        identities: {type: integer, format: int64, description: "How many there are, or 0 where the orchestrator was lost before the suite had declared them all."}
+        batch: {type: integer, description: How many identities each of the suite's reports carried.}
+        digest:
+          type: string
+          description: >-
+            The SHA-256, in hex, of the JSON object `{"definition":...,"files":{...}}` of the stream's
+            source, its keys in order and its lines ending in a line feed.
+        first: {type: string, description: "The source's `first`."}
+
+    StreamKept:
+      type: object
+      required: [regenerates]
+      properties:
+        regenerates: {type: boolean, description: Whether the orchestrator can generate the stream itself.}
+        why: {type: string, description: Why it cannot.}
+
+    RunRecord:
+      type: object
+      description: >-
+        A run's record: its streams as they were declared, their seeds, its window, and the identities
+        declared by hand, sealed so that only the orchestrator can read or make one.
+      required: [runId, seq, sealed]
+      properties:
+        runId: {type: string}
+        seq: {type: integer, format: int64, description: "The run's `record` when it was issued."}
+        sealed: {type: string, contentEncoding: base64}
+        by: {type: string, description: "Who hands it back, for the run's journal."}
+
     OpenRun:
       type: object
       required: [initiator, group, protocol]
@@ -812,6 +969,13 @@ components:
           type: integer
           format: int64
           description: The footprint version the instance's last prepared or completed round began from.
+        record: {type: integer, format: int64, description: "The latest of the run's records the instance has said it holds."}
+        awaited:
+          type: boolean
+          description: >-
+            The run was put together again, and has not had this instance's prepare rounds since: what
+            it declared went with the orchestrator's storage. The run does not close before it is back,
+            or its cleanup reaches the cleanup deadline.
 
     RunList:
       type: object
@@ -892,7 +1056,32 @@ components:
           type: boolean
           description: >-
             Whether the run closed at the orchestrator's cleanup deadline, with instances that never
-            completed: what they claimed is not answered for (ADR 0023).
+            completed: what they claimed is not answered for (ADR 0023). A run restored without
+            identities only its suite could declare again, which it did not, is unfinished too.
+        record:
+          type: integer
+          format: int64
+          description: >-
+            Numbers the run's record as it is now. A required instance is ready only once it has said it
+            holds that one. Absent where the orchestrator issues none (ADR 0029).
+        restoring:
+          type: boolean
+          description: >-
+            The orchestrator is putting the run together again, after it started or lost it. Every
+            instance on it runs prepare rounds, whatever the state, and reports prepared; the run's
+            cleanup waits for them all.
+        restored:
+          type: boolean
+          description: >-
+            The run has been through that: its prepare rounds may run while its traffic flows, or
+            after it.
+        missing:
+          type: array
+          items: {$ref: "#/components/schemas/MissingStream"}
+          description: >-
+            The streams a restored run stays open for, until its cleanup reaches the cleanup deadline.
+            What did come back is cleaned up meanwhile. Once such a stream is declared again, every
+            instance runs its prepare rounds again.
 
     PublishEvent:
       type: object
@@ -910,7 +1099,7 @@ components:
         runId: {type: string}
         type:
           type: string
-          enum: [run.opened, run.footprint-updated, run.traffic-complete, run.settled, run.cleanup-ready, run.failed, run.abandoned]
+          enum: [run.opened, run.footprint-updated, run.traffic-complete, run.settled, run.cleanup-ready, run.failed, run.abandoned, run.restored, run.record-updated]
         time: {type: string, format: date-time}
         ref: {type: string, description: Where to read the run.}
 
@@ -937,6 +1126,13 @@ components:
           description: >-
             The run's footprintVersion when the round behind this status began. Prepared and completed
             need it: a round that began before the footprint last grew has not seen what grew.
+        start:
+          type: string
+          description: >-
+            The Stormbreaker-Start of the response the round read the run from. Where the orchestrator
+            issues run records, prepared and completed need it, and one from an earlier start is
+            refused with 409: the round read, or declared, what this start may not have.
+        record: {type: integer, format: int64, description: "The run's record the instance holds."}
 
     FootprintEntry:
       type: object
@@ -960,6 +1156,11 @@ components:
         entries:
           type: array
           items: {$ref: "#/components/schemas/FootprintEntry"}
+        stream:
+          type: string
+          description: >-
+            The stream the suite's identities come from, when they come from one: the run's record then
+            holds the stream's source instead of them.
 
     FootprintResult:
       type: object
@@ -1012,3 +1213,7 @@ components:
           type: integer
           format: int64
           description: Where the walk ends; pass it with the next pages.
+        record:
+          type: integer
+          format: int64
+          description: The number of the run's record that covers what is on the page. A dispatcher holds that one, or a later one, before it writes anything for it.

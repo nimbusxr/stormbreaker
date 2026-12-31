@@ -149,6 +149,11 @@ jobs:
       - if: needs.changes.outputs.tests == 'true'
         run: scripts/gotest.sh -race -timeout 10m ./...
         shell: bash
+        env:
+          # Windows alone reads these: its own are on the system's drive, where the tests' databases
+          # take seconds to write.
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
       # On macOS and Windows this job keeps the module cache too (lint does on Linux).
       - if: ${{ !cancelled() }}
         uses: ./.github/actions/go-cache

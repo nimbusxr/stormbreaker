@@ -20,13 +20,27 @@ These hold on these assumptions, which the orchestrator's deployment must meet:
 
 - **One orchestrator writes its database.** One replica, `Recreate` on upgrade, and a volume that one pod can mount (`ReadWriteOncePod` where the cluster has it).
 - **The volume honors fsync**: a block volume, not a network file system that acknowledges writes it has not stored.
-- **The volume has room.** The orchestrator keeps a reserve and refuses new growth below it; a write that still finds the disk full fails and rolls back, and nothing already committed is lost.
+- **The volume has room**, and the pod is allowed it (`--store-limit`, on a pod's own disk). The orchestrator keeps a reserve and refuses new growth below it; a write that still finds the disk full fails and rolls back, and nothing already committed is lost.
 - **Backups are copies of a consistent database**: SQLite's online backup, or a tool that streams the write-ahead log. A file copied under a running orchestrator is not a backup.
+
+## When the storage is lost
+
+With a [record key](/guides/deploy-the-orchestrator/#on-storage-that-can-be-lost), a run does not need the orchestrator's database to survive:
+
+- **Before traffic flows, every required dispatcher holds the run's record**, sealed: what it takes to put the run together again. The gate waits for it. No `Prepare` hook sees an identity before its dispatcher holds the record that covers it.
+- **An open run comes back** as long as its suite or one of its dispatchers is still there. Its identities are generated again from its streams, and its cleanup waits until every instance has declared again.
+- **No other run opens on its dispatchers meanwhile.** After a start, new runs wait one lease.
+- **It stays open for what has not come back**: a dispatcher that is still away, or a stream only its project can generate, which [`axx stormbreaker restore`](/guides/deploy-the-orchestrator/#a-stream-that-calls-your-own-go-functions) declares again. The rest is cleaned up meanwhile.
+- **What never comes back is said.** At the cleanup deadline the run closes `unfinished`, and its journal says how many identities were lost, and where, and which dispatchers never returned.
+
+Tests lose the database at every point of a run, whole or back to an older copy, with the run's suite alive or gone. They pass only if every team's store ends up empty.
+
+What is lost with it: closed runs and their journals, unless [a bucket has a copy](/guides/deploy-the-orchestrator/#keep-a-copy-in-a-bucket). And a run whose suite and every dispatcher went down with the orchestrator, until its suite's record file is given back.
 
 ## Coordination
 
 - **No zombie runs.** A run whose suite stops renewing its lease is abandoned and cleaned up.
-- **No zombie instances.** An instance whose lease lapses is unreachable, so a replica that scaled away holds no run up.
+- **No zombie instances.** An instance whose lease lapses is unreachable, so a replica that scaled away holds no run up. A run put together again after a loss is the exception: what its instances declared was lost, so it stays open for each to come back, until the cleanup deadline.
 - **The readiness gate fails closed.** Required instances report afresh on a cadence. A stale, blocked or unreachable one fails the run, and optional ones never hold the gate.
 - **Rounds converge**, because declarations are pure functions of the footprint.
 - **The gate counts a round on the footprint it saw.** A round reports the footprint version it began from, so one that missed the last growth never opens the gate, however late it reports.

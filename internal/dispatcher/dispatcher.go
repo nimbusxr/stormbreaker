@@ -6,6 +6,9 @@
 //
 // Notifications are only doorbells: every pass reads the run from the orchestrator and acts on
 // what it finds, so a missed, repeated or reordered notification costs nothing.
+//
+// It also keeps the record of each run it is on, for the orchestrator's sake and not its own: one
+// that starts again without the run gets it back from here (ADR 0029).
 package dispatcher
 
 import (
@@ -158,17 +161,21 @@ type Dispatcher struct {
 
 	mu         sync.Mutex
 	registered bool
-	joined     bool // it has joined its groups since it started
+	joined     bool // it has joined its groups since it, or the orchestrator, started
 	renewals   int
+	start      string // the orchestrator's start it registered with
 	cursor     int64
 	tracked    map[string]bool // the runs it is working on: it goes over them again on every sweep
 	settled    map[string]round
+	records    map[string]*protocol.RunRecord // the records of the runs it is working on
+	again      chan struct{}                  // the orchestrator started again: register, and go over every run
 }
 
 // round is a round that settled: prepared, or cleanup completed. Until something is reported
 // where its hook read, another round would only find the same, so the dispatcher says the same
 // again instead of running one: at sixty million claims, a round is a walk of them all.
 type round struct {
+	start   string // the orchestrator's start it read the run from
 	state   string // the run's state the round was for
 	inputs  string // the rest of what the hook saw of the run (inputs)
 	version int64  // the footprint version it began from
@@ -214,7 +221,7 @@ func (r *reads) all() []walk {
 // inputs is what a hook sees of a run besides its footprint. A round settled on other inputs
 // is no answer for these.
 func inputs(run *protocol.Run) string {
-	return fmt.Sprint(run.Streams, run.WindowFrom.UnixNano(), run.WindowTo, run.Failed, run.Abandoned)
+	return fmt.Sprint(run.Streams, run.WindowFrom.UnixNano(), run.WindowTo, run.Failed, run.Abandoned, run.Restoring)
 }
 
 // New returns a dispatcher. It does nothing until Run.
@@ -253,7 +260,7 @@ func New(cfg Config, hooks Hooks) (*Dispatcher, error) {
 	return &Dispatcher{
 		cfg: cfg, hooks: hooks, client: client, log: cfg.Logger.With("dispatcher", cfg.Name, "instance", cfg.Instance),
 		now: time.Now, passes: newPasses(), seen: newSeen(10_000), tracked: map[string]bool{},
-		settled: map[string]round{},
+		settled: map[string]round{}, records: map[string]*protocol.RunRecord{}, again: make(chan struct{}, 1),
 	}, nil
 }
 
@@ -333,9 +340,12 @@ func (d *Dispatcher) Run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			<-renewed
-			d.passes.wait()
+			d.passes.stop()
 			return
 		case <-t.C:
+			d.sweep(ctx)
+		case <-d.again:
+			d.renew(ctx)
 			d.sweep(ctx)
 		}
 	}
@@ -369,9 +379,11 @@ const rejoinEvery = 6
 func (d *Dispatcher) register(ctx context.Context) error {
 	if _, err := d.client.Register(ctx, protocol.Registration{
 		Name: d.cfg.Name, Instance: d.cfg.Instance, Team: d.cfg.Team, CallbackURL: d.cfg.CallbackURL, Secret: d.cfg.Secret,
+		Records: true,
 	}); err != nil {
 		return err
 	}
+	d.notice()
 	d.mu.Lock()
 	join := !d.joined || d.renewals%rejoinEvery == 0
 	d.renewals++
@@ -390,12 +402,35 @@ func (d *Dispatcher) register(ctx context.Context) error {
 	return nil
 }
 
+// notice looks at which start of the orchestrator answered last. A new one may have lost what this
+// instance told the last: its registration, its groups, where it was in the event feed. It starts
+// over with all of them, and goes over every run at once rather than at its next sweep.
+func (d *Dispatcher) notice() {
+	start := d.client.Start()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if start == "" || start == d.start {
+		return
+	}
+	first := d.start == ""
+	d.start = start
+	if first {
+		return
+	}
+	d.log.Warn("the orchestrator started again; registering, and going over every run", "start", start)
+	d.joined, d.cursor = false, 0
+	select {
+	case d.again <- struct{}{}:
+	default:
+	}
+}
+
 // sweep is the event-feed backstop and the cadence of fresh reports: it reads the feed from
 // where it left off, as far as it gets within Reassert, and goes over every run it saw there and
 // every run it is working on.
 func (d *Dispatcher) sweep(ctx context.Context) {
 	d.mu.Lock()
-	registered, cursor := d.registered, d.cursor
+	registered, cursor, start := d.registered, d.cursor, d.start
 	d.mu.Unlock()
 	if !registered {
 		return
@@ -429,7 +464,9 @@ func (d *Dispatcher) sweep(ctx context.Context) {
 		}
 	}
 	d.mu.Lock()
-	d.cursor = cursor
+	if d.start == start { // a cursor means nothing to another start
+		d.cursor = cursor
+	}
 	for id := range d.tracked {
 		if !touched[id] {
 			order = append(order, id)
@@ -451,13 +488,14 @@ func (d *Dispatcher) forget(runID string) {
 	d.mu.Lock()
 	delete(d.tracked, runID)
 	delete(d.settled, runID)
+	delete(d.records, runID)
 	d.mu.Unlock()
 	d.passes.forget(runID)
 }
 
 // process is one pass over a run: read it, and act on its state.
 func (d *Dispatcher) process(ctx context.Context, runID string) {
-	run, err := d.client.Run(ctx, runID)
+	run, err := d.read(ctx, runID)
 	if err != nil {
 		if protocol.StatusOf(err) == http.StatusNotFound {
 			d.forget(runID)
@@ -466,21 +504,87 @@ func (d *Dispatcher) process(ctx context.Context, runID string) {
 		d.log.Warn("cannot read the run", "run", runID, "err", err)
 		return
 	}
-	if !d.onRun(run) {
+	if !d.onRun(run) || run.State == protocol.StateClosed {
 		d.forget(runID)
 		return
 	}
-	switch run.State {
-	case protocol.StateOpened:
+	kept := d.keep(ctx, run, run.Record)
+	switch {
+	case kept != nil && (run.Restoring || run.State == protocol.StateOpened):
+		// What a prepare hook writes, somebody has to be able to answer for if the orchestrator loses
+		// the run: not before this instance holds its record.
+		d.track(runID)
+		d.log.Warn("cannot read the run's record; preparing once it can", "run", runID, "err", kept)
+	case run.Restoring, run.State == protocol.StateOpened:
+		// The orchestrator puts a run together again from prepare rounds, whatever its state: what
+		// this instance declared is declared again before anything is cleaned up.
 		d.prepare(ctx, run)
-	case protocol.StateCleanup:
+	case run.State == protocol.StateCleanup:
 		// A failed or abandoned run is cleaned up all the same: the mess is still ours.
 		d.cleanup(ctx, run)
-	case protocol.StateClosed:
-		d.forget(runID)
 	default:
 		d.track(runID)
 	}
+}
+
+// read reads a run. One the orchestrator lost, or read from a new start, which may have an older copy
+// of it, gets its record back first.
+func (d *Dispatcher) read(ctx context.Context, runID string) (*protocol.Run, error) {
+	run, err := d.client.Run(ctx, runID)
+	d.notice()
+	d.mu.Lock()
+	rec := d.records[runID]
+	d.mu.Unlock()
+	lost := protocol.StatusOf(err) == http.StatusNotFound
+	if rec == nil || (!lost && (err != nil || rec.Start == run.Start)) {
+		return run, err
+	}
+	back := *rec
+	back.By = d.cfg.Name + "/" + d.cfg.Instance
+	run, err = d.client.Restore(ctx, back)
+	switch protocol.StatusOf(err) {
+	case http.StatusGone, http.StatusUnprocessableEntity:
+		// It will never take it: the run is over, or the record was sealed with another key.
+		d.log.Warn("the orchestrator does not take a run's record back", "run", runID, "err", err)
+		d.mu.Lock()
+		delete(d.records, runID)
+		d.mu.Unlock()
+		return d.client.Run(ctx, runID)
+	}
+	if err == nil && lost {
+		d.log.Warn("the orchestrator had lost a run; handed its record back", "run", runID)
+	}
+	return run, err
+}
+
+// keep holds the run's record, number seq or later, for an orchestrator that loses the run. One it
+// cannot read now it reads on the next pass: until then the instance prepares nothing, and the run's
+// gate waits.
+func (d *Dispatcher) keep(ctx context.Context, run *protocol.Run, seq int64) error {
+	d.mu.Lock()
+	held := d.records[run.ID]
+	d.mu.Unlock()
+	if seq == 0 || (held != nil && held.Seq >= seq && held.Start == run.Start) {
+		return nil
+	}
+	rec, err := d.client.Record(ctx, run.ID)
+	if err != nil {
+		return err
+	}
+	d.mu.Lock()
+	d.records[run.ID] = rec
+	d.mu.Unlock()
+	return nil
+}
+
+// holds is the run's record this instance holds from the start the run was read from, or 0.
+func (d *Dispatcher) holds(run *protocol.Run) int64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if rec := d.records[run.ID]; rec != nil && rec.Start == run.Start {
+		return rec.Seq
+	}
+	return 0
 }
 
 func (d *Dispatcher) onRun(run *protocol.Run) bool {
@@ -492,13 +596,23 @@ func (d *Dispatcher) onRun(run *protocol.Run) bool {
 	return false
 }
 
-// footprint is the hooks' walk of a run's footprint, a page at a time, recording each walk in rec.
-func (d *Dispatcher) footprint(runID string, rec *reads) Footprint {
+// footprint is the hooks' walk of a run's footprint, a page at a time, recording each walk in rec. It
+// is all from the start of the orchestrator the run was read from: another start may number its
+// reports otherwise, and a walk across two would miss some.
+func (d *Dispatcher) footprint(run *protocol.Run, rec *reads) Footprint {
 	return func(ctx context.Context, only protocol.FootprintFilter) iter.Seq2[protocol.Claim, error] {
 		return func(yield func(protocol.Claim, error) bool) {
 			var after, until int64
 			for first := true; ; first = false {
-				page, err := d.client.FootprintPage(ctx, runID, after, until, 64, only)
+				page, err := d.client.FootprintPage(ctx, run.ID, after, until, 64, only)
+				if err == nil && page.Start != run.Start && run.Record != 0 {
+					err = protocol.ErrRestarted
+				}
+				if err == nil && run.State != protocol.StateCleanup {
+					// The hook may write for what is on the page: this instance holds the record that
+					// covers it first.
+					err = d.keep(ctx, run, page.Record)
+				}
 				if err != nil {
 					yield(protocol.Claim{}, err)
 					return
@@ -527,19 +641,21 @@ func (d *Dispatcher) footprint(runID string, rec *reads) Footprint {
 // unread says whether something was reported, since a round, where its hook read: a report past
 // the end of one of its walks, that the walk's filter keeps. One small request a walk answers
 // it; an error says yes, and the round runs.
-func (d *Dispatcher) unread(ctx context.Context, runID string, last round) bool {
+func (d *Dispatcher) unread(ctx context.Context, run *protocol.Run, last round) bool {
 	for _, w := range last.read {
-		page, err := d.client.FootprintPage(ctx, runID, w.until, 0, 1, w.only)
-		if err != nil || len(page.Reports) > 0 {
+		page, err := d.client.FootprintPage(ctx, run.ID, w.until, 0, 1, w.only)
+		if err != nil || len(page.Reports) > 0 || (page.Start != run.Start && run.Record != 0) {
 			return true
 		}
 	}
 	return false
 }
 
-func (d *Dispatcher) report(ctx context.Context, runID string, s protocol.Status) {
-	if err := d.client.ReportStatus(ctx, runID, d.cfg.Name, d.cfg.Instance, s); err != nil {
-		d.log.Warn("cannot report status", "run", runID, "status", s.State, "err", err)
+func (d *Dispatcher) report(ctx context.Context, run *protocol.Run, s protocol.Status) {
+	s.Start, s.Record = run.Start, d.holds(run)
+	if err := d.client.ReportStatus(ctx, run.ID, d.cfg.Name, d.cfg.Instance, s); err != nil {
+		d.log.Warn("cannot report status", "run", run.ID, "status", s.State, "err", err)
+		d.notice()
 	}
 }
 
@@ -557,8 +673,13 @@ func (d *Dispatcher) still(ctx context.Context, run *protocol.Run) bool {
 	if !ok || last.state != run.State || last.inputs != inputs(run) {
 		return false
 	}
+	// Where the orchestrator issues records, its storage is one that may be lost: a new start may not
+	// have what the round declared, nor number the reports it read as they were.
+	if run.Record != 0 && last.start != run.Start {
+		return false
+	}
 	if last.version != run.FootprintVersion {
-		if d.unread(ctx, run.ID, last) {
+		if d.unread(ctx, run, last) {
 			return false
 		}
 		last.version, last.status.FootprintVersion = run.FootprintVersion, run.FootprintVersion
@@ -567,7 +688,7 @@ func (d *Dispatcher) still(ctx context.Context, run *protocol.Run) bool {
 		d.settled[run.ID] = last
 		d.mu.Unlock()
 	}
-	d.report(ctx, run.ID, last.status)
+	d.report(ctx, run, last.status)
 	return true
 }
 
@@ -577,18 +698,18 @@ func (d *Dispatcher) settle(ctx context.Context, run *protocol.Run, s protocol.S
 	s.FootprintVersion = run.FootprintVersion
 	d.mu.Lock()
 	if s.State == protocol.StatusPrepared || s.State == protocol.StatusCompleted {
-		d.settled[run.ID] = round{state: run.State, inputs: inputs(run), version: run.FootprintVersion, status: s, read: read.all()}
+		d.settled[run.ID] = round{start: run.Start, state: run.State, inputs: inputs(run), version: run.FootprintVersion, status: s, read: read.all()}
 	} else {
 		delete(d.settled, run.ID)
 	}
 	d.mu.Unlock()
-	d.report(ctx, run.ID, s)
+	d.report(ctx, run, s)
 }
 
 // working reports the instance in progress, every Reassert, until the returned stop: a round
 // over millions of claims outlasts the orchestrator's patience with an instance that has
 // acknowledged a run and gone quiet. A round shorter than Reassert says nothing extra.
-func (d *Dispatcher) working(ctx context.Context, runID, hook string) (stop func()) {
+func (d *Dispatcher) working(ctx context.Context, run *protocol.Run, hook string) (stop func()) {
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	began := d.now()
@@ -605,7 +726,7 @@ func (d *Dispatcher) working(ctx context.Context, runID, hook string) (stop func
 				if took := d.now().Sub(began).Round(time.Second); took >= time.Second {
 					detail += ", " + took.String() + " so far"
 				}
-				d.report(ctx, runID, protocol.Status{State: protocol.StatusInProgress, Detail: detail})
+				d.report(ctx, run, protocol.Status{State: protocol.StatusInProgress, Detail: detail})
 			}
 		}
 	}()
@@ -636,10 +757,10 @@ func (d *Dispatcher) prepare(ctx context.Context, run *protocol.Run) {
 		d.settle(ctx, run, protocol.Status{State: protocol.StatusPrepared, Detail: "no prepare hook; nothing to declare"}, &reads{})
 		return
 	}
-	stop := d.working(ctx, run.ID, "prepare")
+	stop := d.working(ctx, run, "prepare")
 	r := d.newReporter(ctx, run.ID, protocol.ResolutionExpected)
 	read := &reads{}
-	err := d.hooks.Prepare(ctx, run, d.footprint(run.ID, read), func(e protocol.FootprintEntry) error { return r.add(e) })
+	err := d.hooks.Prepare(ctx, run, d.footprint(run, read), func(e protocol.FootprintEntry) error { return r.add(e) })
 	if err == nil {
 		err = r.flush()
 	}
@@ -666,10 +787,10 @@ func (d *Dispatcher) cleanup(ctx context.Context, run *protocol.Run) {
 		d.settle(ctx, run, protocol.Status{State: protocol.StatusCompleted, Evidence: "no cleanup hook; nothing to remove"}, &reads{})
 		return
 	}
-	stop := d.working(ctx, run.ID, "cleanup")
+	stop := d.working(ctx, run, "cleanup")
 	r := d.newReporter(ctx, run.ID, "")
 	read := &reads{}
-	complete, err := d.hooks.Cleanup(ctx, run, d.footprint(run.ID, read), func(e protocol.FootprintEntry) error { return r.add(e) })
+	complete, err := d.hooks.Cleanup(ctx, run, d.footprint(run, read), func(e protocol.FootprintEntry) error { return r.add(e) })
 	if err == nil {
 		err = r.flush()
 	}
