@@ -41,8 +41,16 @@ const (
 func (o *Orchestrator) distrust(ctx context.Context) error {
 	return o.tx(ctx, func(tx *sql.Tx) error {
 		if !o.issues() {
-			_, err := tx.ExecContext(ctx, `update runs set record_seq = 0, restoring = 0 where record_seq != 0 or restoring != 0`)
-			return err
+			for _, drop := range []string{
+				`update runs set record_seq = 0, restoring = 0 where record_seq != 0 or restoring != 0`,
+				`update run_dispatchers set awaited = 0 where awaited != 0`,
+				`update run_project_streams set missing = 0 where missing != 0`,
+			} {
+				if _, err := tx.ExecContext(ctx, drop); err != nil {
+					return err
+				}
+			}
+			return nil
 		}
 		ids, err := strings0(tx.QueryContext(ctx, `select id from runs where state in (?, ?, ?) or (state = ? and restoring != 0) order by opened_at`,
 			protocol.StateOpened, protocol.StateTrafficComplete, protocol.StateSettled, protocol.StateCleanup))

@@ -716,3 +716,30 @@ func TestWhatIsDeclaredAgainAfterItWasRemovedIsThereAgain(t *testing.T) {
 		}
 	}
 }
+
+// Without its record key, an orchestrator puts nothing together again: a run that waited for that ends
+// as any other does.
+func TestARunStopsWaitingWhenTheRecordKeyGoes(t *testing.T) {
+	was := newEnv(t, withRecords)
+	was.join("delivery", "parcels/east", "tracking/shared")
+	run := was.open("delivery", "parcels")
+	src, ids := projectSource(60_000)
+	was.say(run.ID, "morning", src, ids)
+	now := newEnv(t, withRecords)
+	now.join("delivery", "parcels/east")
+	now.giveBack(was.record(run.ID))
+	now.publish(run.ID, protocol.EventAbandoned)
+
+	now.o.sealer = nil
+	if err := now.o.distrust(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	now.clock.advance(time.Minute)
+	now.join("delivery", "parcels/east")
+	now.expect(http.StatusNoContent, http.MethodPost, "/runs/"+run.ID+"/dispatchers/parcels/status?instance=east",
+		protocol.Status{State: protocol.StatusCompleted, FootprintVersion: now.run(run.ID).FootprintVersion})
+	now.housekeeping()
+	if r := now.run(run.ID); r.State != protocol.StateClosed || !r.Unfinished {
+		t.Errorf("the run is %s, unfinished %t, awaiting %+v and %+v", r.State, r.Unfinished, r.Dispatchers, r.Missing)
+	}
+}

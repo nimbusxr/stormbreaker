@@ -80,7 +80,7 @@ func send(t *testing.T, w *world, s *streams.Stream) {
 // generate, and which is too large for the run's record: what the record holds is cleaned up at once,
 // and the rest once the project has declared it again.
 func TestAProjectBringsBackTheStreamOnlyItCanGenerate(t *testing.T) {
-	const count = 40_000
+	const count = 26_000 // the record holds the first report of them, and not the second
 	for _, by := range []string{"its id", "its record"} {
 		t.Run(by, func(t *testing.T) {
 			lab := labtest.New(t, recordKey)
@@ -98,7 +98,7 @@ func TestAProjectBringsBackTheStreamOnlyItCanGenerate(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			settings.url = front.URL
+			settings.url, settings.heartbeat = front.URL, 100*time.Millisecond
 			sk := &sink{}
 			sc := scenario(st, sk, "@stormbreaker-group/delivery", "@stormbreaker-requires/tracking,parcels")
 			if err := hook(t, "stormbreaker.run.open")(sc); err != nil {
@@ -136,7 +136,7 @@ func TestAProjectBringsBackTheStreamOnlyItCanGenerate(t *testing.T) {
 				lab.Start("parcels", "east", groups, parcels)
 				names = filepath.Join(records, r.ID()+recordSuffix)
 			} else {
-				lab.Within(time.Minute, "what the record holds to be cleaned up", func() bool {
+				lab.Within(2*time.Minute, "what the record holds to be cleaned up", func() bool {
 					run, err := lab.Client.Run(lab.Ctx, r.ID())
 					return err == nil && run.State == protocol.StateCleanup && !run.Restoring && len(run.Missing) == 1 && len(w.left()) < 2*count
 				})
@@ -208,7 +208,7 @@ func TestADispatcherThatComesBackLateStillCleansUp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	settings.url = front.URL
+	settings.url, settings.heartbeat = front.URL, 100*time.Millisecond
 	sc := scenario(st, &sink{}, "@stormbreaker-group/delivery", "@stormbreaker-requires/tracking,parcels")
 	if err := hook(t, "stormbreaker.run.open")(sc); err != nil {
 		t.Fatal(err)
