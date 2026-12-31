@@ -5,7 +5,7 @@ go 1.27.0
 require (
 	github.com/goccy/go-yaml v1.19.2
 	github.com/iskorotkov/avro/v2 v2.36.0
-	github.com/nimbusxr/axx v0.8.24
+	github.com/nimbusxr/axx v0.8.25
 	github.com/pb33f/libopenapi v0.46.0
 	github.com/pb33f/libopenapi-validator v0.17.1
 	github.com/spf13/cobra v1.10.2

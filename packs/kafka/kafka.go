@@ -324,11 +324,6 @@ type encoder struct {
 
 	mu      sync.Mutex
 	schemas map[string]string
-
-	// The schemas whose first record is encoded, which registers them. Records are encoded on every
-	// core, and a registry may refuse a schema that is being registered already.
-	first sync.Mutex
-	known sync.Map
 }
 
 func (e *encoder) schemaOf(rec *streams.Record) (string, error) {
@@ -372,11 +367,6 @@ func (e *encoder) record(ctx context.Context, rec *streams.Record) (*kgo.Record,
 	if err != nil {
 		return nil, err
 	}
-	_, known := e.known.Load(schema)
-	if !known {
-		e.first.Lock()
-		defer e.first.Unlock()
-	}
 	if kr.Key, err = e.ser.Key(ctx, key); err != nil {
 		return nil, err
 	}
@@ -388,9 +378,6 @@ func (e *encoder) record(ctx context.Context, rec *streams.Record) (*kgo.Record,
 		}
 	} else {
 		kr.Value = rec.Data.CompactJSON()
-	}
-	if !known {
-		e.known.Store(schema, true)
 	}
 	if e.b.headMeta != "" {
 		v := rec.Metadata.Get(e.b.headMeta)
