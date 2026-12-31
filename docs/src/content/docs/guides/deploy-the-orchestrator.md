@@ -176,11 +176,13 @@ dbs:
       url: s3://your-bucket/orchestrator
 ```
 
-**Set a record key as well.** The copy is about a second behind: what the orchestrator answered for in that second is not in it. The runs' records bring it back.
+For a store that speaks S3 and is not AWS's, add its `endpoint` beside the `url`, and `force-path-style: true` if it does not name buckets in its host.
 
-Tested with Litestream 0.5.21, copying to a directory in the bucket's place, under 480 reports of 5,000 identities a second. Killed at full load, the copy was whole and missed the last 1.1 seconds. Meanwhile:
+**Set a record key as well.** The copy is a second or two behind: what the orchestrator answered for in that time is not in it. The runs' records bring it back.
 
-- the orchestrator took about a quarter fewer reports, and its slowest write took just under a second;
+Tested with Litestream 0.5.21 and an S3 bucket in [floci](https://floci.io), an emulator, under 440 reports of 5,000 identities a second. Killed at full load, the copy was whole and missed the last 1.8 seconds. In the lab, with the manifest above, the pod was deleted between runs and in the middle of one: every finished run was still there, and nothing was left behind. While Litestream copies:
+
+- the orchestrator takes a quarter to a third fewer reports at full load, and its slowest write took about a second;
 - the write-ahead log reached 485 MB. It counts toward `--store-limit`, and Litestream's own files beside the database do not: leave room for them between that limit and the disk's.
 
 ## Watch it
