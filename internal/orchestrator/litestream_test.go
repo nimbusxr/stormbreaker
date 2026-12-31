@@ -101,7 +101,8 @@ func TestLitestreamCopiesARunningOrchestrator(t *testing.T) {
 					}
 					began := time.Now()
 					_, err := c.ReportFootprint(ctx, run.ID, protocol.Suite, "", protocol.FootprintReport{Entries: []protocol.FootprintEntry{
-						{Store: "parcels", Locator: fmt.Sprintf("/%s/%d/%d", name, w, n), Identities: ids, Resolution: protocol.ResolutionExpected}}})
+						{Store: "parcels", Locator: fmt.Sprintf("/%s/%d/%d", name, w, n), Identities: ids, Resolution: protocol.ResolutionExpected},
+					}})
 					if err != nil {
 						t.Errorf("%s: %v", name, err)
 						return
