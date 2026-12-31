@@ -20,8 +20,8 @@ In your acceptance suite's `axx-packs.yaml` ([every pack](/guides/install/#the-p
 ```yaml title="axx-packs.yaml"
 packs:
   - rest
-  - github.com/nimbusxr/stormbreaker/packs/core@v0.1.2
-  - github.com/nimbusxr/stormbreaker/packs/rest@v0.1.2
+  - github.com/nimbusxr/stormbreaker/packs/core@v0.1.3
+  - github.com/nimbusxr/stormbreaker/packs/rest@v0.1.3
 ```
 
 <!-- x-release-please-end -->

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.3](https://github.com/nimbusxr/stormbreaker/compare/v0.1.2...v0.1.3) (2026-12-31)
+
+
+### Features
+
+* **orchestrator:** a run that left nothing behind drops its identities as it closes ([#14](https://github.com/nimbusxr/stormbreaker/issues/14)) ([dc71148](https://github.com/nimbusxr/stormbreaker/commit/dc71148867e5009a526e99f0cd49e9c2c0c9c480))
+
 ## [0.1.2](https://github.com/nimbusxr/stormbreaker/compare/v0.1.1...v0.1.2) (2026-12-31)
 
 
