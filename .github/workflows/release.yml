@@ -207,10 +207,18 @@ jobs:
           install_args: "go goreleaser"
           # Tools are cached from main only: pull requests read them.
           cache_save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      # A dry run publishes nothing, so it can reuse CI's cross-build cache.
+      # A dry run publishes nothing, so it can reuse CI's cross-build caches, one for each OS.
       - uses: ./.github/actions/go-cache
         with:
-          build: cross
+          build: cross-linux
+      - uses: ./.github/actions/go-cache
+        with:
+          build: cross-darwin
+          modules: "false"
+      - uses: ./.github/actions/go-cache
+        with:
+          build: cross-windows
+          modules: "false"
       - uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610 # v0
       # Docker Hub's images (the builder's own among them) through Google's mirror.
       - uses: ./.github/actions/docker-hub-mirror
