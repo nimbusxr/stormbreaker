@@ -252,3 +252,43 @@ func TestBackoffGrowsAndIsBounded(t *testing.T) {
 		}
 	}
 }
+
+// A lease with a moment left when the orchestrator starts again is no different from one that lapsed
+// while it was down: whoever holds it renews every third of a lease, and could not until now.
+func TestALeaseAboutToLapseAtARestartGetsAWholeOne(t *testing.T) {
+	e := newEnv(t)
+	lease := e.o.cfg.Lease
+	e.join("delivery", "parcels/east")
+	run := e.open("delivery", "parcels")
+	e.clock.advance(lease - time.Second) // down for almost all of it
+	restarted, err := Open(context.Background(), e.o.cfg, WithClock(e.clock.now), WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { restarted.Close() })
+	enforce := func() (*runRow, string) {
+		t.Helper()
+		for _, f := range []func(context.Context) error{restarted.EnforceReadiness, restarted.EnforceLeases} {
+			if err := f(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r, err := restarted.runRow(t.Context(), restarted.ro, run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ds, err := restarted.runDispatchers(t.Context(), restarted.ro, run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r, ds[0].state
+	}
+	e.clock.advance(lease / 3) // both leases are past their end, and neither holder's next renewal is due yet
+	if r, state := enforce(); r.failed || r.abandoned || state == protocol.InstanceUnreachable {
+		t.Errorf("a third of a lease after the start: failed %t (%s), abandoned %t, its dispatcher %s", r.failed, r.failReason.String, r.abandoned, state)
+	}
+	e.clock.advance(lease) // and nobody renewed
+	if r, state := enforce(); !r.failed && !r.abandoned || state != protocol.InstanceUnreachable {
+		t.Errorf("a lease after the start: failed %t, abandoned %t, its dispatcher %s", r.failed, r.abandoned, state)
+	}
+}
