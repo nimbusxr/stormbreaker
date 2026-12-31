@@ -19,10 +19,10 @@ List them in your suite's `axx-packs.yaml` by module; axx builds itself with the
 packs:
   - rest
   - kafka
-  - github.com/nimbusxr/stormbreaker/packs/core@v0.1.1
-  - github.com/nimbusxr/stormbreaker/packs/rest@v0.1.1
-  - github.com/nimbusxr/stormbreaker/packs/kafka@v0.1.1
-  - github.com/nimbusxr/stormbreaker/packs/prometheus@v0.1.1
+  - github.com/nimbusxr/stormbreaker/packs/core@v0.1.2
+  - github.com/nimbusxr/stormbreaker/packs/rest@v0.1.2
+  - github.com/nimbusxr/stormbreaker/packs/kafka@v0.1.2
+  - github.com/nimbusxr/stormbreaker/packs/prometheus@v0.1.2
 ```
 
 <!-- x-release-please-end -->

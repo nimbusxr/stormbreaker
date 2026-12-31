@@ -137,7 +137,7 @@ List it in the suite's `axx-packs.yaml`, after stormbreaker-core ([its packs](/g
 
 ```yaml title="axx-packs.yaml"
 packs:
-  - github.com/nimbusxr/stormbreaker/packs/core@v0.1.1
+  - github.com/nimbusxr/stormbreaker/packs/core@v0.1.2
   - ../grpc-load   # its directory, or its module and version once it is published
 ```
 
