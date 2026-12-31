@@ -508,8 +508,13 @@ func (d *Dispatcher) process(ctx context.Context, runID string) {
 		d.forget(runID)
 		return
 	}
-	d.keep(ctx, run)
+	kept := d.keep(ctx, run, run.Record)
 	switch {
+	case kept != nil && (run.Restoring || run.State == protocol.StateOpened):
+		// What a prepare hook writes, somebody has to be able to answer for if the orchestrator loses
+		// the run: not before this instance holds its record.
+		d.track(runID)
+		d.log.Warn("cannot read the run's record; preparing once it can", "run", runID, "err", kept)
 	case run.Restoring, run.State == protocol.StateOpened:
 		// The orchestrator puts a run together again from prepare rounds, whatever its state: what
 		// this instance declared is declared again before anything is cleaned up.
@@ -552,24 +557,24 @@ func (d *Dispatcher) read(ctx context.Context, runID string) (*protocol.Run, err
 	return run, err
 }
 
-// keep holds the run's record as it is now, for an orchestrator that loses the run. One it cannot
-// read now it reads on the next pass: until then the instance does not say it holds it, and the
-// run's gate waits.
-func (d *Dispatcher) keep(ctx context.Context, run *protocol.Run) {
+// keep holds the run's record, number seq or later, for an orchestrator that loses the run. One it
+// cannot read now it reads on the next pass: until then the instance prepares nothing, and the run's
+// gate waits.
+func (d *Dispatcher) keep(ctx context.Context, run *protocol.Run, seq int64) error {
 	d.mu.Lock()
 	held := d.records[run.ID]
 	d.mu.Unlock()
-	if run.Record == 0 || (held != nil && held.Seq == run.Record && held.Start == run.Start) {
-		return
+	if seq == 0 || (held != nil && held.Seq >= seq && held.Start == run.Start) {
+		return nil
 	}
 	rec, err := d.client.Record(ctx, run.ID)
 	if err != nil {
-		d.log.Warn("cannot read the run's record", "run", run.ID, "err", err)
-		return
+		return err
 	}
 	d.mu.Lock()
 	d.records[run.ID] = rec
 	d.mu.Unlock()
+	return nil
 }
 
 // holds is the run's record this instance holds from the start the run was read from, or 0.
@@ -602,6 +607,11 @@ func (d *Dispatcher) footprint(run *protocol.Run, rec *reads) Footprint {
 				page, err := d.client.FootprintPage(ctx, run.ID, after, until, 64, only)
 				if err == nil && page.Start != run.Start && run.Record != 0 {
 					err = protocol.ErrRestarted
+				}
+				if err == nil && run.State != protocol.StateCleanup {
+					// The hook may write for what is on the page: this instance holds the record that
+					// covers it first.
+					err = d.keep(ctx, run, page.Record)
 				}
 				if err != nil {
 					yield(protocol.Claim{}, err)

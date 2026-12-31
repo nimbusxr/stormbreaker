@@ -68,7 +68,8 @@ func (w *world) left() []string {
 	return out
 }
 
-// team is the hooks of the team that keeps store: from what `from` claims, it declares own(id).
+// team is the hooks of the team that keeps store: from what `from` claims, it declares own(id). The
+// parcels team's prepare writes each parcel before it declares it, as the lab's does.
 func (w *world) team(name, from, store string, own func(string) string) dispatcher.Hooks {
 	return dispatcher.Hooks{
 		Prepare: func(ctx context.Context, run *protocol.Run, fp dispatcher.Footprint, declare dispatcher.Report) error {
@@ -76,6 +77,11 @@ func (w *world) team(name, from, store string, own func(string) string) dispatch
 			for c, err := range fp(ctx, protocol.FootprintFilter{Dispatchers: []string{from}}) {
 				if err != nil {
 					return err
+				}
+				if name == "parcels" {
+					w.mu.Lock()
+					w.stores[store][own(c.Identity)] = true
+					w.mu.Unlock()
 				}
 				if err := declare(protocol.FootprintEntry{Store: store, Locator: "all", Identities: []string{own(c.Identity)}}); err != nil {
 					return err
@@ -205,6 +211,10 @@ func loseAt(t *testing.T, at string, after time.Duration, store string, gone, re
 	}
 	settings.url, settings.heartbeat, settings.poll = suiteFront.URL, 100*time.Millisecond, 20*time.Millisecond
 
+	if at == "declaring" {
+		// The dispatchers prepare while the suite is still declaring, as they do for a large stream.
+		suiteFront.Slow("/source", 300*time.Millisecond)
+	}
 	copyFile := filepath.Join(t.TempDir(), "older.db")
 	lab.Save(copyFile)
 	var runID atomic.Value
@@ -215,6 +225,7 @@ func loseAt(t *testing.T, at string, after time.Duration, store string, gone, re
 	last := ""
 	lose := func() {
 		hit = true
+		defer close(lost) // whatever fails meanwhile, the test goes on to say so
 		if gone {
 			w.mu.Lock()
 			suiteFront.Cut()
@@ -229,7 +240,6 @@ func loseAt(t *testing.T, at string, after time.Duration, store string, gone, re
 			lab.Load(copyFile)
 		}
 		lab.Up()
-		close(lost)
 		go func() {
 			defer close(restarted)
 			if restart {
@@ -346,10 +356,17 @@ func loseAt(t *testing.T, at string, after time.Duration, store string, gone, re
 			}
 			break
 		}
-		if protocol.StatusOf(err) == http.StatusNotFound && (gone && (at == "opened" || at == "") || at == "" && ended) && len(w.left()) == 0 {
-			// Its suite went away as it opened, before anyone held its record or anything of it was
-			// declared, or it had closed: it is gone too, and it left nothing.
-			return
+		if protocol.StatusOf(err) == http.StatusNotFound && (gone || ended) {
+			// Its suite went away before any dispatcher had begun to prepare, or saw it close. Once
+			// others may open again nobody will bring it back, and it must have left nothing.
+			select {
+			case <-contender:
+				if left := w.left(); len(left) > 0 {
+					t.Errorf("the run is gone, and %d records are still there: %v ...", len(left), left[:min(3, len(left))])
+				}
+				return
+			default:
+			}
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("the run did not close: %+v, %v; still there: %v\n%s", run, err, w.left(), tell())
@@ -403,6 +420,51 @@ func TestALiveSuiteKeepsItsLeaseWhileItSaysEverythingAgain(t *testing.T) {
 	run, err := lab.Client.Run(lab.Ctx, r.ID())
 	if err != nil || run.Abandoned || run.Claims != 40 {
 		t.Errorf("after saying it all again: %+v, %v", run, err)
+	}
+	sc.SetStatus("passed")
+	if err := sc.Close(); err != nil {
+		t.Error(err)
+	}
+}
+
+// What a prepare hook writes somebody has to be able to answer for: it is not called, and sees no
+// identity, before its dispatcher holds the record that covers it.
+func TestNothingIsPreparedBeforeItsRecordIsHeld(t *testing.T) {
+	t.Parallel()
+	lab := labtest.New(t, recordKey)
+	var seen atomic.Int64
+	lab.Start("parcels", "east", []string{"delivery"}, dispatcher.Hooks{Prepare: func(ctx context.Context, _ *protocol.Run, fp dispatcher.Footprint, _ dispatcher.Report) error {
+		for _, err := range fp(ctx, protocol.FootprintFilter{}) {
+			if err != nil {
+				return err
+			}
+			seen.Add(1)
+		}
+		return nil
+	}})
+	st := suiteWith(t, Config{URL: lab.Front().URL, Token: labtest.Token, Readiness: "10s", Close: "10s", Records: t.TempDir()})
+	lab.Refuse("/record")
+	sc := scenario(st, &sink{}, "@stormbreaker-group/delivery", "@stormbreaker-requires/parcels")
+	if err := hook(t, "stormbreaker.run.open")(sc); err != nil {
+		t.Fatal(err)
+	}
+	r, _ := Current(sc)
+	if err := r.DeclareObserved(sc.Context(), "parcels", "/parcels", []string{"by-hand"}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(time.Second)
+	if n := seen.Load(); n != 0 {
+		t.Errorf("the hook saw %d identities its dispatcher holds no record of", n)
+	}
+	if run, err := r.View(sc.Context()); err != nil || run.Gate.Open {
+		t.Errorf("the gate is open with no record held: %+v, %v", run, err)
+	}
+	lab.Refuse("")
+	if err := r.Ready(sc.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if seen.Load() == 0 {
+		t.Error("the hook never saw the identity")
 	}
 	sc.SetStatus("passed")
 	if err := sc.Close(); err != nil {

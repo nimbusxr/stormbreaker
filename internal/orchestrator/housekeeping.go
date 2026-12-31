@@ -6,14 +6,18 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nimbusxr/stormbreaker/protocol"
 )
 
 // Serve runs the orchestrator's clocks until ctx is done: notifications, readiness, leases,
-// closing and retention.
+// closing and retention. It returns once every one has stopped, so that nothing uses the database
+// after it.
 func (o *Orchestrator) Serve(ctx context.Context) {
+	var clocks sync.WaitGroup
+	defer clocks.Wait()
 	tick := func(every time.Duration, what string, fn func(context.Context) error) {
 		t := time.NewTicker(every)
 		defer t.Stop()
@@ -28,21 +32,24 @@ func (o *Orchestrator) Serve(ctx context.Context) {
 			}
 		}
 	}
+	every := func(d time.Duration, what string, fn func(context.Context) error) {
+		clocks.Go(func() { tick(d, what, fn) })
+	}
 	// The write-ahead log goes back into the database here, once a second, rather than after
 	// every commit that finds it long: with readers always reading, a checkpoint after a commit
 	// rarely finishes, and every commit after it would try again, on the writer's time.
-	go tick(time.Second, "checkpoint", o.checkpoint)
-	go tick(2*time.Second, "readiness", o.EnforceReadiness)
-	go tick(min(5*time.Second, o.cfg.Lease/3), "leases", o.EnforceLeases)
+	every(time.Second, "checkpoint", o.checkpoint)
+	every(2*time.Second, "readiness", o.EnforceReadiness)
+	every(min(5*time.Second, o.cfg.Lease/3), "leases", o.EnforceLeases)
 	// Dispatcher instances' renewals are written together, once a second (ADR 0025).
-	go tick(time.Second, "lease renewals", o.flushLeases)
+	every(time.Second, "lease renewals", o.flushLeases)
 	// Runs being put together again move on (ADR 0029).
-	go tick(250*time.Millisecond, "restore", o.Restore)
+	every(250*time.Millisecond, "restore", o.Restore)
 	// Progress nobody renewed goes (ADR 0027).
-	go tick(30*time.Second, "progress", o.sweepProgress)
+	every(30*time.Second, "progress", o.sweepProgress)
 	// Closing is the last thing a run waits on, so look often; it is one indexed read.
-	go tick(250*time.Millisecond, "close", o.CloseSettled)
-	go tick(time.Hour, "retention", func(ctx context.Context) error {
+	every(250*time.Millisecond, "close", o.CloseSettled)
+	every(time.Hour, "retention", func(ctx context.Context) error {
 		n, err := o.Prune(ctx)
 		if n > 0 {
 			o.log.Info("pruned closed runs past retention", "runs", n)

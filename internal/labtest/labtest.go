@@ -46,16 +46,24 @@ type Lab struct {
 	behind atomic.Int64
 }
 
+// serving is the start of the orchestrator that is up, if one is.
+type serving struct {
+	handler atomic.Pointer[http.Handler]
+	// answering is held by every request it is answering.
+	answering sync.RWMutex
+}
+
 // Front is an address the orchestrator is reached at, whichever start of it is up. While it is down, or
 // the front is cut, a request gets no answer, as from a process that is gone.
 type Front struct {
 	URL string
-	up  *atomic.Pointer[http.Handler]
+	up  *serving
 	cut atomic.Bool
 
-	mu    sync.Mutex
-	slow  string
-	delay time.Duration
+	mu     sync.Mutex
+	slow   string
+	delay  time.Duration
+	refuse string
 }
 
 // Cut makes the front answer nobody: whoever reaches the orchestrator through it has gone away.
@@ -68,14 +76,31 @@ func (f *Front) Slow(part string, delay time.Duration) {
 	f.slow, f.delay = part, delay
 }
 
+// Refuse makes requests whose path ends in suffix fail, as one a gateway loses, until it is called
+// with "".
+func (f *Front) Refuse(suffix string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.refuse = suffix
+}
+
+// Refuse makes the dispatchers' requests, and the lab's own, whose path ends in suffix fail.
+func (l *Lab) Refuse(suffix string) { l.front.Refuse(suffix) }
+
 func (f *Front) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
-	slow, delay := f.slow, f.delay
+	slow, delay, refuse := f.slow, f.delay, f.refuse
 	f.mu.Unlock()
+	if refuse != "" && strings.HasSuffix(r.URL.Path, refuse) {
+		http.Error(w, "refused by the test", http.StatusBadGateway)
+		return
+	}
 	if slow != "" && strings.Contains(r.URL.Path, slow) {
 		time.Sleep(delay)
 	}
-	h := f.up.Load()
+	f.up.answering.RLock()
+	defer f.up.answering.RUnlock()
+	h := f.up.handler.Load()
 	if h == nil || f.cut.Load() {
 		panic(http.ErrAbortHandler)
 	}
@@ -83,7 +108,7 @@ func (f *Front) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// whatever it wrote to its store.
 	rec := httptest.NewRecorder()
 	(*h).ServeHTTP(rec, r)
-	if f.up.Load() != h || f.cut.Load() {
+	if f.up.handler.Load() != h || f.cut.Load() {
 		panic(http.ErrAbortHandler)
 	}
 	for k, v := range rec.Header() {
@@ -106,7 +131,7 @@ func New(t testing.TB, tune ...func(*orchestrator.Config)) *Lab {
 		f(&cfg)
 	}
 	l := &Lab{T: t, Ctx: ctx, cfg: cfg}
-	l.front = l.newFront(&atomic.Pointer[http.Handler]{})
+	l.front = l.newFront(&serving{})
 	l.URL, l.Client = l.front.URL, protocol.NewClient(l.front.URL, Token)
 	// The first start is of an orchestrator that has been up a while: one that issues run records
 	// takes no new runs for a lease after it starts.
@@ -120,7 +145,7 @@ func New(t testing.TB, tune ...func(*orchestrator.Config)) *Lab {
 	return l
 }
 
-func (l *Lab) newFront(up *atomic.Pointer[http.Handler]) *Front {
+func (l *Lab) newFront(up *serving) *Front {
 	f := &Front{up: up}
 	srv := httptest.NewUnstartedServer(f)
 	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
@@ -144,7 +169,7 @@ func (l *Lab) Up() {
 		l.T.Fatal(err)
 	}
 	h := o.Handler()
-	l.front.up.Store(&h)
+	l.front.up.handler.Store(&h)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -159,7 +184,10 @@ func (l *Lab) Up() {
 
 // Down stops the orchestrator. Requests get no answer, those under way included, until it is Up.
 func (l *Lab) Down() {
-	l.front.up.Store(nil)
+	l.front.up.handler.Store(nil)
+	// Those under way end before its database closes, as when it is told to stop.
+	l.front.up.answering.Lock()
+	l.front.up.answering.Unlock() //nolint:staticcheck // only to wait for them
 	if l.stop != nil {
 		l.stop()
 		l.stop = nil

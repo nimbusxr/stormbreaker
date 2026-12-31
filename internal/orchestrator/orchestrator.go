@@ -1108,11 +1108,17 @@ func (o *Orchestrator) ReportFootprint(ctx context.Context, runID, name, instanc
 			if _, err := tx.ExecContext(ctx, `update runs set footprint_updated_at = ?, footprint_version = footprint_version + 1 where id = ?`, now, runID); err != nil {
 				return err
 			}
-			// What the suite declares by hand goes into the run's record. What it declares from a
-			// stream is there once the stream's source is.
-			if suite && rep.Stream == "" {
-				if err := o.bump(ctx, tx, runID); err != nil {
+			// What the suite declares goes into the run's record, but for what it declares from a
+			// stream whose source is there already.
+			if suite && o.issues() {
+				covered, err := sourced(ctx, tx, runID, rep)
+				if err != nil {
 					return err
+				}
+				if !covered {
+					if err := o.bump(ctx, tx, runID); err != nil {
+						return err
+					}
 				}
 			}
 			// Everyone, the reporter included: an instance settles by running again and finding
@@ -1416,7 +1422,11 @@ func (o *Orchestrator) FootprintPage(ctx context.Context, runID string, after, u
 	if last > 0 {
 		page.Next = &last
 	}
-	return page, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Read after the reports: the record's number moves with what it has to cover.
+	return page, o.ro.QueryRowContext(ctx, `select record_seq from runs where id = ?`, runID).Scan(&page.Record)
 }
 
 // Claims settles a run's footprint in memory: who claims what, after supersession. A later

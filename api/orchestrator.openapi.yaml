@@ -882,7 +882,8 @@ components:
           additionalProperties: {type: string}
         store: {type: string, minLength: 1}
         locator: {type: string, minLength: 1}
-        identities: {type: integer, format: int64, minimum: 1, description: How many the suite declared there.}
+        identities: {type: integer, format: int64, minimum: 0, description: "How many the suite declared there; 0 before it declares the first, so that the run's record covers them from then on."}
+        batch: {type: integer, minimum: 0, description: "How many identities each report of the stream carries, but for its last."}
 
     StreamKept:
       type: object
@@ -1175,3 +1176,7 @@ components:
           type: integer
           format: int64
           description: Where the walk ends; pass it with the next pages.
+        record:
+          type: integer
+          format: int64
+          description: The number of the run's record that covers what is on the page. A dispatcher holds that one, or a later one, before it writes anything for it.

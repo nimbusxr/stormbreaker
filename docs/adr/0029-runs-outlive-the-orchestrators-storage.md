@@ -21,7 +21,9 @@ What a run has to be cleaned up from is small. Its identities may be millions, b
 - **It holds what the run is**: its id, group, state and window; its dispatchers; its streams, each with its definition, the fixture factory's specs it is generated from, and where its identities were declared. Identities declared by hand are in it as they are, up to 1 MiB packed. Past that it holds how many there were, and where.
 - **It is sealed** with AES-256-GCM, under a key derived from the record key and bound to the run's id. Whoever keeps it can neither read nor change it.
 - **It has a number**, which moves when the run's record does: a stream added, identities declared by hand, a transition.
+- **A stream is in it before its first identity is declared.** Dispatchers prepare while a large stream is still being declared, and what their hooks write by then has to be found again. If the orchestrator is lost in the middle, it declares the whole stream.
 - **The suite and every dispatcher instance on the run keep the latest**, in memory. The suite also writes it to a file until the run closes.
+- **No hook sees an identity before its dispatcher holds the record that covers it.** Each page of the footprint names that record's number. A dispatcher that cannot read the record prepares nothing until it can.
 - **The gate waits for it.** An instance's `prepared` counts only once it holds the run's record as it is. Before a run's traffic can flow, every required dispatcher can give the run back.
 
 ### A loss is noticed

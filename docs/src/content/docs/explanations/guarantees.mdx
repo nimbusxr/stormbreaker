@@ -27,7 +27,7 @@ These hold on these assumptions, which the orchestrator's deployment must meet:
 
 With a [record key](/guides/deploy-the-orchestrator/#on-storage-that-can-be-lost), a run does not need the orchestrator's database to survive:
 
-- **Before traffic flows, every required dispatcher holds the run's record**, sealed: what it takes to put the run together again. The gate waits for it.
+- **Before traffic flows, every required dispatcher holds the run's record**, sealed: what it takes to put the run together again. The gate waits for it. No `Prepare` hook sees an identity before its dispatcher holds the record that covers it.
 - **An open run comes back** as long as its suite or one of its dispatchers is still there. Its identities are generated again from its streams, and its cleanup waits until every instance has declared again.
 - **No other run opens on its dispatchers meanwhile.** After a start, new runs wait one lease.
 - **What cannot come back is said.** The run closes `unfinished`, and its journal says how many identities were lost, and where.

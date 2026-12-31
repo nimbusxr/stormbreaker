@@ -138,7 +138,7 @@ func (o *Orchestrator) lacks(ctx context.Context, q querier, rec *runRecord) (bo
 		}
 	}
 	for _, s := range rec.Sources {
-		if no, err := missing(`select count(*) from run_sources where run_id = ? and stream = ? and store = ? and locator = ?`, rec.Run, s.Stream, s.Store, s.Locator); no || err != nil {
+		if no, err := missing(`select count(*) from run_sources where run_id = ? and stream = ? and store = ? and locator = ? and identities >= ?`, rec.Run, s.Stream, s.Store, s.Locator, s.Identities); no || err != nil {
 			return no, err
 		}
 	}
@@ -197,7 +197,7 @@ func (o *Orchestrator) merge(ctx context.Context, tx *sql.Tx, rec *runRecord, by
 	}
 	for _, s := range rec.Sources {
 		if err := exec(`insert into run_sources (run_id, stream, store, locator, definition, files, identities, batch) values (?, ?, ?, ?, ?, ?, ?, ?)
-			on conflict do nothing`, rec.Run, s.Stream, s.Store, s.Locator, s.Definition, s.Files, s.Identities, s.Batch); err != nil {
+			on conflict do update set identities = max(identities, excluded.identities)`, rec.Run, s.Stream, s.Store, s.Locator, s.Definition, s.Files, s.Identities, s.Batch); err != nil {
 			return err
 		}
 	}
@@ -363,7 +363,7 @@ func (o *Orchestrator) generateMissing(ctx context.Context, runID string) (*gene
 		if err != nil {
 			return nil, err
 		}
-		if has >= s.Identities {
+		if s.Identities > 0 && has >= s.Identities {
 			continue
 		}
 		n, why, err := o.regenerate(ctx, r, s)
@@ -371,7 +371,7 @@ func (o *Orchestrator) generateMissing(ctx context.Context, runID string) (*gene
 			return nil, err
 		}
 		if why != "" {
-			did.lost[s.key()] = s.Identities - has
+			did.lost[s.key()] = max(1, s.Identities-has) // how many there were is not known until all are declared
 			did.story = append(did.story, fmt.Sprintf("cannot generate the %s stream again: %s", s.Stream, why))
 			continue
 		}
@@ -408,7 +408,7 @@ func (o *Orchestrator) streamsDeclared(ctx context.Context, runID string, did *g
 			if err != nil {
 				return err
 			}
-			if has >= s.Identities {
+			if s.Identities > 0 && has >= s.Identities {
 				continue
 			}
 			n, seen := did.lost[s.key()]
@@ -472,6 +472,13 @@ func (o *Orchestrator) regenerate(ctx context.Context, r *runRow, s recordSource
 		return n, "", stored
 	case err != nil:
 		return n, err.Error(), nil //nolint:nilerr // why it cannot is the answer
+	case s.Identities == 0:
+		// The store was lost while the suite declared them: now it is known how many there are.
+		return n, "", o.tx(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `update run_sources set identities = ? where run_id = ? and stream = ? and store = ? and locator = ? and identities = 0`,
+				n, r.id, s.Stream, s.Store, s.Locator)
+			return err
+		})
 	case n != s.Identities:
 		return n, fmt.Sprintf("it generates %d identities, and the suite declared %d", n, s.Identities), nil
 	}

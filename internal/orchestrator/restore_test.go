@@ -326,8 +326,7 @@ func TestPuttingARunTogetherLeavesTheReserve(t *testing.T) {
 	now := newEnv(t, withRecords)
 	now.join("delivery", "parcels/east")
 	now.giveBack(was.record(run.ID))
-	reserve := now.o.cfg.DiskReserve
-	now.o.cfg.DiskReserve = 1 << 62
+	now.o.cfg.StoreLimit = 1 // full, on every platform
 	now.restore()
 	if got := now.identities(run.ID, "parcels"); len(got) != 0 {
 		t.Errorf("%d identities were written below the reserve", len(got))
@@ -335,9 +334,91 @@ func TestPuttingARunTogetherLeavesTheReserve(t *testing.T) {
 	if r := now.run(run.ID); !r.Restoring {
 		t.Error("the run went on without its streams")
 	}
-	now.o.cfg.DiskReserve = reserve
+	now.o.cfg.StoreLimit = 0
 	now.restore()
 	if got := now.identities(run.ID, "parcels"); len(got) != len(ids) {
 		t.Errorf("%d of %d identities came back once there was room", len(got), len(ids))
+	}
+}
+
+// A dispatcher prepares for a stream while the suite is still declaring it. Lost then, with the suite
+// gone, the run comes back with the whole stream: what was declared of it is in there.
+func TestAStreamIsInTheRecordBeforeItsFirstIdentity(t *testing.T) {
+	was := newEnv(t, withRecords)
+	was.join("delivery", "parcels/east")
+	run := was.open("delivery", "parcels")
+	src := source(100)
+	src.Identities, src.Batch = 0, 40
+	was.expect(http.StatusNoContent, http.MethodPost, "/runs/"+run.ID+"/streams", protocol.StreamRef{Name: "morning", Seed: run.ID})
+	if kept := decode[protocol.StreamKept](t, was.expect(http.StatusOK, http.MethodPut, "/runs/"+run.ID+"/streams/morning/source", src)); !kept.Regenerates {
+		t.Fatalf("the orchestrator says it cannot generate the stream: %s", kept.Why)
+	}
+	page := func(e *env) protocol.FootprintPage {
+		return decode[protocol.FootprintPage](t, e.expect(http.StatusOK, http.MethodGet, "/runs/"+run.ID+"/footprint", nil))
+	}
+	was.expect(http.StatusOK, http.MethodPost, "/runs/"+run.ID+"/footprint/suite?instance=suite",
+		protocol.FootprintReport{Stream: "morning", Entries: []protocol.FootprintEntry{expected("parcels", "/parcels", "the-first-of-them")}})
+	seen := page(was)
+	rec := was.record(run.ID)
+	if seen.Record == 0 || rec.Seq != seen.Record || len(seen.Reports) != 1 {
+		t.Fatalf("a page of %d reports is covered by record %d, and the run's is %d", len(seen.Reports), seen.Record, rec.Seq)
+	}
+
+	now := newEnv(t, withRecords)
+	now.join("delivery", "parcels/east")
+	now.giveBack(rec)
+	now.restore()
+	if got := now.identities(run.ID, "parcels"); len(got) != 100 {
+		t.Errorf("%d of the stream's 100 identities came back", len(got))
+	}
+	if r, err := now.o.runRow(t.Context(), now.o.ro, run.ID); err != nil || r.restoring != restoringRounds {
+		t.Errorf("the run did not move on: phase %d, %v", r.restoring, err)
+	}
+	// The suite, had it lived, says how many there were: nothing is missing.
+	src.Identities = 100
+	now.expect(http.StatusOK, http.MethodPut, "/runs/"+run.ID+"/streams/morning/source", src)
+	if r, _ := now.o.runRow(t.Context(), now.o.ro, run.ID); r.restoring != restoringRounds {
+		t.Error("the suite's word on a whole stream set the run back")
+	}
+}
+
+// What the orchestrator cannot generate is in the record by value, from the moment it is declared.
+func TestAStreamThatCannotBeGeneratedIsInTheRecordByValue(t *testing.T) {
+	was := newEnv(t, withRecords)
+	was.join("delivery", "parcels/east")
+	run := was.open("delivery", "parcels")
+	src := source(3)
+	src.Files["parcel.prototype.yaml"] = "data:\n  country: DE\n  label: ${ourOwnFunction(country)}\n"
+	src.Identities = 0
+	was.expect(http.StatusNoContent, http.MethodPost, "/runs/"+run.ID+"/streams", protocol.StreamRef{Name: "morning", Seed: run.ID})
+	put := func() protocol.StreamKept {
+		return decode[protocol.StreamKept](t, was.expect(http.StatusOK, http.MethodPut, "/runs/"+run.ID+"/streams/morning/source", src))
+	}
+	if kept := put(); kept.Regenerates || !strings.Contains(kept.Why, "ourOwnFunction") {
+		t.Errorf("before the first identity: %+v", kept)
+	}
+	declare := func(id string) {
+		was.expect(http.StatusOK, http.MethodPost, "/runs/"+run.ID+"/footprint/suite?instance=suite",
+			protocol.FootprintReport{Stream: "morning", Entries: []protocol.FootprintEntry{expected("parcels", "/parcels", id)}})
+	}
+	back := func() []string {
+		now := newEnv(t, withRecords)
+		now.join("delivery", "parcels/east")
+		now.giveBack(was.record(run.ID))
+		now.restore()
+		return now.identities(run.ID, "parcels")
+	}
+	declare("a")
+	if got := back(); !slices.Equal(got, []string{"a"}) {
+		t.Errorf("after the first, %v came back", got)
+	}
+	declare("b")
+	declare("c")
+	src.Identities = 3
+	if kept := put(); kept.Regenerates {
+		t.Error("the orchestrator says it can generate the stream once it is declared")
+	}
+	if got := back(); !slices.Equal(got, []string{"a", "b", "c"}) {
+		t.Errorf("after all of them, %v came back", got)
 	}
 }

@@ -185,7 +185,10 @@ func (r *Run) sayAgain(ctx context.Context) error {
 		}
 		// Where the orchestrator has the stream's source, from the record, it declares the stream
 		// itself. Where it does not, or cannot, the suite does.
-		kept, err := r.client.SetStreamSource(ctx, r.id, b.name, b.source)
+		h.mu.Lock()
+		source := b.source
+		h.mu.Unlock()
+		kept, err := r.client.SetStreamSource(ctx, r.id, b.name, source)
 		if err == nil && kept.Regenerates {
 			continue
 		}
@@ -195,7 +198,7 @@ func (r *Run) sayAgain(ctx context.Context) error {
 		if _, err := b.stream.Identities(DeclareBatch, func(ids []string) error { return r.reportOnce(ctx, b.store, b.locator, b.name, ids) }); err != nil {
 			return err
 		}
-		if _, err := r.client.SetStreamSource(ctx, r.id, b.name, b.source); err != nil {
+		if _, err := r.client.SetStreamSource(ctx, r.id, b.name, source); err != nil {
 			return err
 		}
 	}
@@ -228,28 +231,41 @@ func (r *Run) say(ctx context.Context, store, locator, stream string, identities
 }
 
 // declareStream declares every identity of a stream, and gives the orchestrator the stream's source
-// for the run's record.
+// for the run's record: before the first, as dispatchers prepare for them while the rest are still
+// being declared, and again with how many there were.
 func (r *Run) declareStream(ctx context.Context, b *binding) (int, error) {
 	const tries = 5
+	h := &r.held
+	source := func() (*protocol.StreamKept, error) {
+		var kept *protocol.StreamKept
+		err := r.call(ctx, func() error {
+			var err error
+			kept, err = r.client.SetStreamSource(ctx, r.id, b.name, b.source)
+			return err
+		})
+		return kept, err
+	}
+	if h.issued() {
+		h.mu.Lock()
+		h.binds = append(h.binds, b)
+		h.mu.Unlock()
+		if _, err := source(); err != nil {
+			return 0, fmt.Errorf("give the orchestrator the %s stream's source: %w", b.name, err)
+		}
+		if run, err := r.client.Run(ctx, r.id); err == nil {
+			r.keep(ctx, run)
+		}
+	}
 	for try := 1; ; try++ {
 		start := r.client.Start()
 		n, err := b.stream.Identities(DeclareBatch, func(ids []string) error { return r.say(ctx, b.store, b.locator, b.name, ids) })
 		if err != nil || !r.held.issued() {
 			return n, err
 		}
-		b.source.Identities = int64(n)
-		h := &r.held
 		h.mu.Lock()
-		if try == 1 {
-			h.binds = append(h.binds, b)
-		}
+		b.source.Identities = int64(n)
 		h.mu.Unlock()
-		var kept *protocol.StreamKept
-		err = r.call(ctx, func() error {
-			var err error
-			kept, err = r.client.SetStreamSource(ctx, r.id, b.name, b.source)
-			return err
-		})
+		kept, err := source()
 		if (protocol.StatusOf(err) == http.StatusConflict || (err == nil && !kept.Regenerates && r.client.Start() != start)) && try < tries {
 			continue // the orchestrator started again meanwhile, and has not all of it
 		}
@@ -270,7 +286,7 @@ func (r *Run) sourceOf(path, store, locator string) (protocol.StreamSource, erro
 		return protocol.StreamSource{}, err
 	}
 	files, err := streams.Sources(r.settings.fixtures)
-	return protocol.StreamSource{Definition: string(def), Files: files, Store: store, Locator: locator}, err
+	return protocol.StreamSource{Definition: string(def), Files: files, Store: store, Locator: locator, Batch: DeclareBatch}, err
 }
 
 // publish publishes a lifecycle event on the run.

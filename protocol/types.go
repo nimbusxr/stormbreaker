@@ -228,7 +228,11 @@ type StreamSource struct {
 	Files      map[string]string `json:"files"`
 	Store      string            `json:"store"`
 	Locator    string            `json:"locator"`
-	Identities int64             `json:"identities"`
+	// Identities is how many there are, once every one is declared. A suite sends the source before it
+	// declares the first, with 0: from then on the run's record covers them.
+	Identities int64 `json:"identities"`
+	// Batch is how many identities each report of the stream carries, but for its last.
+	Batch int `json:"batch,omitempty"`
 }
 
 // StreamKept says whether the orchestrator can generate a stream again from its source, and why not.
@@ -362,6 +366,9 @@ type FootprintPage struct {
 	Reports []Report `json:"reports"`
 	Next    *int64   `json:"next"`
 	Until   int64    `json:"until"`
+	// Record is the number of the run's record that covers what is on the page, or 0 where the
+	// orchestrator issues none. A dispatcher holds that one before its hook sees the page.
+	Record int64 `json:"record,omitempty"`
 	// Start is the start of the orchestrator that answered: StartHeader. A walk whose pages come from
 	// two starts has not read one footprint. The client sets it.
 	Start string `json:"-"`
