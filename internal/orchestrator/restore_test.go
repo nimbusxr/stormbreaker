@@ -312,3 +312,32 @@ func TestNewRunsWaitALeaseAfterAStartWithRecords(t *testing.T) {
 	plain.o.started = plain.clock.now()
 	plain.open("delivery", "parcels")
 }
+
+// Declaring a run's streams again leaves the reserve alone, which cleaning up needs, and goes on once
+// there is room.
+func TestPuttingARunTogetherLeavesTheReserve(t *testing.T) {
+	old := restoreRetry
+	restoreRetry = 0
+	defer func() { restoreRetry = old }()
+	was := newEnv(t, withRecords)
+	was.join("delivery", "parcels/east")
+	run := was.open("delivery", "parcels")
+	ids, _ := was.bind(run, "morning", source(400))
+	now := newEnv(t, withRecords)
+	now.join("delivery", "parcels/east")
+	now.giveBack(was.record(run.ID))
+	reserve := now.o.cfg.DiskReserve
+	now.o.cfg.DiskReserve = 1 << 62
+	now.restore()
+	if got := now.identities(run.ID, "parcels"); len(got) != 0 {
+		t.Errorf("%d identities were written below the reserve", len(got))
+	}
+	if r := now.run(run.ID); !r.Restoring {
+		t.Error("the run went on without its streams")
+	}
+	now.o.cfg.DiskReserve = reserve
+	now.restore()
+	if got := now.identities(run.ID, "parcels"); len(got) != len(ids) {
+		t.Errorf("%d of %d identities came back once there was room", len(got), len(ids))
+	}
+}

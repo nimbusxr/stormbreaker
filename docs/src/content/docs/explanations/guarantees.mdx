@@ -20,8 +20,21 @@ These hold on these assumptions, which the orchestrator's deployment must meet:
 
 - **One orchestrator writes its database.** One replica, `Recreate` on upgrade, and a volume that one pod can mount (`ReadWriteOncePod` where the cluster has it).
 - **The volume honors fsync**: a block volume, not a network file system that acknowledges writes it has not stored.
-- **The volume has room.** The orchestrator keeps a reserve and refuses new growth below it; a write that still finds the disk full fails and rolls back, and nothing already committed is lost.
+- **The volume has room**, and the pod is allowed it (`--store-limit`, on a pod's own disk). The orchestrator keeps a reserve and refuses new growth below it; a write that still finds the disk full fails and rolls back, and nothing already committed is lost.
 - **Backups are copies of a consistent database**: SQLite's online backup, or a tool that streams the write-ahead log. A file copied under a running orchestrator is not a backup.
+
+## When the storage is lost
+
+With a [record key](/guides/deploy-the-orchestrator/#on-storage-that-can-be-lost), a run does not need the orchestrator's database to survive:
+
+- **Before traffic flows, every required dispatcher holds the run's record**, sealed: what it takes to put the run together again. The gate waits for it.
+- **An open run comes back** as long as its suite or one of its dispatchers is still there. Its identities are generated again from its streams, and its cleanup waits until every instance has declared again.
+- **No other run opens on its dispatchers meanwhile.** After a start, new runs wait one lease.
+- **What cannot come back is said.** The run closes `unfinished`, and its journal says how many identities were lost, and where.
+
+Tests lose the database at every point of a run, whole or back to an older copy, with the run's suite alive or gone. They pass only if every team's store ends up empty.
+
+What is lost with it: closed runs and their journals, unless [a bucket has a copy](/guides/deploy-the-orchestrator/#keep-a-copy-in-a-bucket). And a run whose suite and every dispatcher went down with the orchestrator, until its suite's record file is given back.
 
 ## Coordination
 

@@ -251,6 +251,9 @@ func (w *restorers) close() {
 // restorersAtOnce is how many runs' streams are declared again at once: generating one uses every CPU.
 const restorersAtOnce = 2
 
+// restoreRetry is how long a run whose streams could not be declared again waits for another try.
+var restoreRetry = 5 * time.Second
+
 // Restore moves the restoring runs on: it declares their streams again, and ends the restoring of
 // those whose instances have all settled.
 func (o *Orchestrator) Restore(ctx context.Context) error {
@@ -296,6 +299,10 @@ func (o *Orchestrator) Restore(ctx context.Context) error {
 			defer w.wg.Done()
 			if err := o.declareAgain(ctx, id); err != nil && ctx.Err() == nil {
 				o.log.Error("cannot declare a restored run's streams again; trying again", "run", id, "err", err)
+				select {
+				case <-ctx.Done():
+				case <-time.After(restoreRetry):
+				}
 			}
 			w.mu.Lock()
 			delete(w.by, id)
@@ -449,6 +456,9 @@ func (o *Orchestrator) regenerate(ctx context.Context, r *runRow, s recordSource
 	}
 	var stored error
 	_, err = st.Identities(s.Batch, func(ids []string) error {
+		if stored = o.mustHaveRoom("declarations"); stored != nil {
+			return stored // the reserve is for cleaning up: the run waits for room
+		}
 		stored = o.tx(ctx, func(tx *sql.Tx) error {
 			_, err := o.say(ctx, tx, r.id, protocol.Suite, protocol.Suite, s.Stream,
 				protocol.FootprintEntry{Store: s.Store, Locator: s.Locator, Identities: ids, Resolution: protocol.ResolutionExpected}, millis(o.now()))

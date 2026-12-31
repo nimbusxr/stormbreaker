@@ -12,7 +12,7 @@ Stormbreaker is in beta. These are the open problems, roughly in order.
 
 ## Operating it
 
-- **A store beyond one SQLite file.** One writer serves an enterprise's environment with room to spare ([scale](/explanations/scale/)). More than that in one environment, or an orchestrator that must survive losing its node without waiting for its volume, needs a store on Postgres, in its own ADR.
+- **A store beyond one SQLite file.** One writer serves an enterprise's environment with room to spare ([scale](/explanations/scale/)), and [runs survive losing the file](/guides/deploy-the-orchestrator/#on-storage-that-can-be-lost). Keeping history too without a volume, or running several orchestrators for one environment, needs a store on Postgres, in its own ADR.
 - **Registrations and groups that end.** A long-lapsed registration stays in the registry, and a group cannot be deleted.
 
 ## Larger and further

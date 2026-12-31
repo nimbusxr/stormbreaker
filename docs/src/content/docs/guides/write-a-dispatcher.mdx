@@ -74,6 +74,7 @@ The lab's dispatchers, `examples/dispatchers/`, are complete examples: one prepa
 - **Removed means checked gone.** Remove, look again, then report. Where removing is not possible now (a compacted topic, an aggregate), report a `CleanBy` date.
 - **Wait for what is still to come.** A store written asynchronously can receive a run's records after cleanup begins: return `complete` false while declared records have not appeared, for a grace after the traffic ended. Better, have the scenario drain first ([the consumer group step](/guides/drive-kafka-load/#let-downstream-drain)).
 - **Work from the footprint, not from memory.** `run.Unanswered` walks what you declared at a place and have not yet answered for, each once, so a restarted cleanup neither removes nor reports anything twice.
+- **A run can come back.** If the orchestrator lost its storage, your hooks go over its open runs again: `Prepare` may run while traffic flows, or once some of the run is cleaned up. Declare as ever; the SDK does the rest. If `Prepare` writes to your store, check `run.Restored`, and write only what is not there, so it never writes over what the traffic made of it.
 - **An identity can come more than once** from `Identities` (several instances can claim it); what you do with each must be idempotent.
 - **Say when you cannot.** Wrap an error with `sdk.ErrBlocked`, and a run that requires you fails at once instead of waiting out its readiness timeout. Any other error is retried on the next pass.
 

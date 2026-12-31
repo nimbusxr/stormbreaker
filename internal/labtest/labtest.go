@@ -265,7 +265,13 @@ func groups0(gs []string) string {
 // Eventually polls ok until it holds, failing the test after ten seconds.
 func (l *Lab) Eventually(what string, ok func() bool) {
 	l.T.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	l.Within(10*time.Second, what, ok)
+}
+
+// Within waits until ok, failing the test after a while.
+func (l *Lab) Within(patience time.Duration, what string, ok func() bool) {
+	l.T.Helper()
+	deadline := time.Now().Add(patience)
 	for !ok() {
 		if time.Now().After(deadline) {
 			l.T.Fatalf("waited for %s", what)

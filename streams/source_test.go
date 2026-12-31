@@ -96,3 +96,32 @@ func TestSourcesHaveALimit(t *testing.T) {
 		t.Error("sources past the limit were read")
 	}
 }
+
+// The orchestrator generates from specs a suite sent it, beside its own secrets: an expression in them
+// must reach neither its environment nor its files.
+func TestSourcesReachNothingOfWhereTheyAreOpened(t *testing.T) {
+	t.Setenv("ORCHESTRATOR_SECRET", "not-for-suites")
+	work := t.TempDir()
+	write(t, work, map[string]string{"secret": "not-for-suites"})
+	for _, value := range []string{"${env:ORCHESTRATOR_SECRET}", "${env:ORCHESTRATOR_SECRET:-none}", "${sys:user.home}", "${file:secret}", "${file:../secret}", "${base64(env:ORCHESTRATOR_SECRET)}"} {
+		for _, schema := range []string{"", "  schema: ../secret\n", "  schema: " + filepath.Join(work, "secret") + "\n"} {
+			st, err := OpenSources(work, "parcels", []byte("count: 1\nmix: [{fixture: parcel#standard, weight: 1}]\n"), map[string]string{
+				"parcel.factory.yaml":   "factory:\n  family: json\n" + schema + "identity:\n  - path: reference\n    format: uuid-name-based\n",
+				"parcel.prototype.yaml": "data:\n  reference: \"" + value + "\"\n",
+				"standard.fixture.yaml": "factory: parcel\n",
+			}, Options{Seed: "s", Run: "run-1"})
+			var said []string
+			if err == nil {
+				_, err = st.Identities(1, func(ids []string) error { said = append(said, ids...); return nil })
+			}
+			if err != nil {
+				said = append(said, err.Error())
+			}
+			for _, s := range said {
+				if strings.Contains(s, "not-for-suites") || strings.Contains(s, "bm90LWZvci1zdWl0ZXM") {
+					t.Errorf("%s, with %q, gave %q", value, schema, s)
+				}
+			}
+		}
+	}
+}

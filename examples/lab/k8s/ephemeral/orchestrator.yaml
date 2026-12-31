@@ -1,0 +1,38 @@
+# The orchestrator with its database on the pod's own disk, for an environment with no volumes to give:
+# scripts/up.sh --ephemeral. The database goes with the pod. With a record key, every run's suite and
+# dispatchers hold what it takes to put the run together again, and give it to the next pod (ADR 0029).
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: orchestrator, namespace: stormbreaker-lab}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: orchestrator}}
+  template:
+    metadata: {labels: {app: orchestrator}}
+    spec:
+      securityContext: {fsGroup: 0}
+      containers:
+        - name: orchestrator
+          image: ghcr.io/nimbusxr/stormbreaker-orchestrator:dev
+          imagePullPolicy: Never
+          env:
+            - name: STORMBREAKER_RECORD_KEY
+              valueFrom: {secretKeyRef: {name: orchestrator, key: record-key}}
+            # Below the volume's limit: past that, the node evicts the pod.
+            - {name: STORMBREAKER_STORE_LIMIT, value: 900MiB}
+          ports: [{containerPort: 8080}]
+          readinessProbe: {httpGet: {path: /healthz, port: 8080}}
+          resources: {requests: {memory: 64Mi}, limits: {memory: 512Mi}}
+          volumeMounts: [{name: data, mountPath: /data}]
+      volumes:
+        - name: data
+          emptyDir: {sizeLimit: 1Gi}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: orchestrator, namespace: stormbreaker-lab}
+spec:
+  type: NodePort
+  selector: {app: orchestrator}
+  ports: [{port: 8080, targetPort: 8080, nodePort: 30080}]
